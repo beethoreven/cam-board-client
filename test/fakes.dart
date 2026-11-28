@@ -301,6 +301,9 @@ class Harness {
   /// 之後每次打開「需要配對碼」會拿到的配對碼，照順序。
   final List<String> pairingCodes = ['123456', '222222', '333333'];
 
+  /// 註冊期間多久重找一次位址。預設不找（零），要測這件事的測試自己設。
+  Duration addressRefreshEvery = Duration.zero;
+
   /// 一張照片多久沒被確認就放棄。
   Duration shotGiveUpAfter = const Duration(seconds: 10);
 
@@ -309,6 +312,7 @@ class Harness {
     resumeGrace: resumeGrace,
     shotGiveUpAfter: shotGiveUpAfter,
     newPairingCode: () => pairingCodes.removeAt(0),
+    addressRefreshEvery: addressRefreshEvery,
     advertiser: advertiser,
     server: server,
     nameStore: store,

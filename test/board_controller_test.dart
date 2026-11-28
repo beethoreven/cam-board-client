@@ -888,6 +888,37 @@ void main() {
     });
   });
 
+  group('畫面上的位址', () {
+    test('註冊期間換了網路：不用離開畫面，位址自己更新', () {
+      fakeAsync((async) {
+        h.addressRefreshEvery = const Duration(seconds: 10);
+        h.controller.register('教室白板');
+        async.flushMicrotasks();
+        expect(h.controller.address, '192.168.43.1:47800');
+
+        h.lanAddress = '192.168.50.7';
+        async.elapse(const Duration(seconds: 11));
+
+        expect(h.controller.address, '192.168.50.7:47800');
+      });
+    });
+
+    test('撤銷註冊之後不再重找', () {
+      fakeAsync((async) {
+        h.addressRefreshEvery = const Duration(seconds: 10);
+        h.controller.register('教室白板');
+        async.flushMicrotasks();
+        h.controller.unregister();
+        async.flushMicrotasks();
+        h.lanAddress = '192.168.50.7';
+        async.elapse(const Duration(seconds: 60));
+
+        expect(h.controller.address, isNull);
+        expect(async.periodicTimerCount, 0);
+      });
+    });
+  });
+
   group('需要配對碼', () {
     setUp(() async {
       await h.controller.register('教室白板');

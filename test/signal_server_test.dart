@@ -228,6 +228,37 @@ void main() {
       }
     });
 
+    test('宣稱很大的資料框：只看到開頭就斷線，不等內容收完', () async {
+      final port = await server.start(boardName: '教室白板');
+      final socket = await SecureSocket.connect(
+        '127.0.0.1',
+        port,
+        onBadCertificate: (_) => true,
+      );
+      final closed = Completer<void>();
+      final received = <int>[];
+      socket.listen(
+        received.addAll,
+        onDone: closed.complete,
+        onError: (_) {
+          if (!closed.isCompleted) closed.complete();
+        },
+      );
+      socket.write(
+        'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n'
+        'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n',
+      );
+      await settle();
+      expect(latin1.decode(received), contains('101'));
+
+      // 只送資料框的開頭：一則文字訊息、長度 5,000,000 bytes、遮罩，後面的內容一個
+      // byte 都不送。看板端如果是「整則收完才檢查」，會一直等下去不斷線。
+      socket.add([0x81, 0xFF, 0, 0, 0, 0, 0, 0x4C, 0x4B, 0x40, 1, 2, 3, 4]);
+      await closed.future.timeout(const Duration(seconds: 2));
+      socket.destroy();
+    });
+
     test('不加密的連線連不進來', () async {
       final port = await server.start(boardName: '教室白板');
 

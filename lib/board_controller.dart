@@ -27,6 +27,7 @@ class BoardController extends ChangeNotifier {
     this._shotGiveUpAfter = shotGiveUpAfter,
     this._videoRestartGrace = videoRestartGrace,
     this._newPairingCode = newPairingCode,
+    this._addressRefreshEvery = const Duration(seconds: 10),
   }) {
     _messages = _server.messages.listen((incoming) {
       final message = incoming.message;
@@ -141,6 +142,11 @@ class BoardController extends ChangeNotifier {
   String? _address;
   int? _port;
 
+  /// 註冊期間多久重找一次位址。手機一直開著這個畫面時換了 Wi-Fi 或開關熱點，
+  /// 畫面上的位址要跟著變，鄉民端照著手動輸入才連得上。只是列出網路介面，很省。
+  final Duration _addressRefreshEvery;
+  Timer? _addressTimer;
+
   /// 上一次操作失敗的原因，可以直接顯示。沒有失敗時是 null。
   String? get error => _error;
   String? _error;
@@ -216,6 +222,13 @@ class BoardController extends ChangeNotifier {
       _address = host == null ? null : '$host:$port';
       await _nameStore.save(_session.name!);
       await _screenAwake.enable();
+      _addressTimer?.cancel();
+      if (_addressRefreshEvery > Duration.zero) {
+        _addressTimer = Timer.periodic(
+          _addressRefreshEvery,
+          (_) => refreshAddress(),
+        );
+      }
       debugPrint('註冊成功：${_session.name}，位址 $_address');
     } on _RegisterFailure catch (e) {
       await _tearDown(ByeReason.boardUnregistered);
@@ -828,6 +841,8 @@ class BoardController extends ChangeNotifier {
         await step();
       } catch (_) {}
     }
+    _addressTimer?.cancel();
+    _addressTimer = null;
     _session.unregister();
     _address = null;
     _port = null;
@@ -837,6 +852,7 @@ class BoardController extends ChangeNotifier {
   @override
   void dispose() {
     _tapHoldTimer?.cancel();
+    _addressTimer?.cancel();
     for (final timer in [
       ..._answerTimers.values,
       ..._graceTimers.values,

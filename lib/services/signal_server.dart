@@ -74,6 +74,10 @@ class WebSocketSignalServer implements SignalServer {
   /// 一則文字訊息最多多長。最大的是連線資訊，通常幾千個字。
   static const maxMessageLength = 64 * 1024;
 
+  /// 一個資料框最多幾個 bytes。一則訊息最長 [maxMessageLength] 個字，
+  /// 每個字最多佔 4 個 bytes。
+  static const maxFrameBytes = maxMessageLength * 4;
+
   /// 多久確認一次對方還在。對方沒回應時連線會被關掉，看板端才知道它走了。
   static const _pingInterval = Duration(seconds: 10);
 
@@ -124,7 +128,12 @@ class WebSocketSignalServer implements SignalServer {
         await request.response.close();
         return;
       }
-      final socket = await WebSocketTransformer.upgrade(request);
+      // 一個資料框超過這個大小，讀到它的開頭就直接斷線，不會先把內容收進記憶體。
+      // 不設的話，同一個網路上的人可以送一則很大的訊息把手機的記憶體吃光。
+      final socket = await WebSocketTransformer.upgrade(
+        request,
+        maxPayloadLength: maxFrameBytes,
+      );
       // 交握的這段時間看板可能已經撤銷註冊了。
       if (!identical(_server, server)) {
         await socket.close();
