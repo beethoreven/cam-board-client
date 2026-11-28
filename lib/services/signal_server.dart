@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:cam_board_core/cam_board_core.dart';
 
+import 'tls_identity.dart';
+
 /// 某個鄉民端送來的一則訊息。
 typedef ViewerMessage = ({String viewerId, SignalMessage message});
 
@@ -48,7 +50,11 @@ class WebSocketSignalServer implements SignalServer {
     this.maxViewers = 16,
     this.silenceTimeout = const Duration(seconds: 10),
     this.lanAddresses = _lanAddresses,
+    this.newContext = newServerContext,
   });
+
+  /// 產生這一次註冊要用的加密設定（臨時金鑰與自簽憑證）。
+  final ServerContextFactory newContext;
 
   /// 這支手機現在在區域網路（Wi-Fi、熱點）上的位址，用來判斷連進來的對方
   /// 是不是從同一類網路來的（規則在 core 的 [isLanPeer]）。
@@ -221,11 +227,17 @@ class WebSocketSignalServer implements SignalServer {
   }
 
   Future<HttpServer> _bind() async {
+    // 連線一律加密：訊息裡有鄉民名稱、配對碼、觀看代號，後面還跟著抄錄的照片。
+    final context = newContext();
     try {
-      return await HttpServer.bind(InternetAddress.anyIPv4, preferredPort);
+      return await HttpServer.bindSecure(
+        InternetAddress.anyIPv4,
+        preferredPort,
+        context,
+      );
     } on SocketException {
       // 埠被佔用。埠 0 代表請系統挑一個空的，實際的埠會跟著廣播出去。
-      return HttpServer.bind(InternetAddress.anyIPv4, 0);
+      return HttpServer.bindSecure(InternetAddress.anyIPv4, 0, context);
     }
   }
 

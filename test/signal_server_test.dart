@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:cam_board_client/services/signal_server.dart';
@@ -5,6 +7,13 @@ import 'package:cam_board_core/cam_board_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// 這裡用真的 WebSocket 連線，確認伺服器實際上能連、訊息格式正確。
+/// 看板端的憑證是自己簽的，鄉民端不檢查它。
+HttpClient anyCertificate() =>
+    HttpClient()..badCertificateCallback = (_, _, _) => true;
+
+Future<WebSocket> openSocket(int port) =>
+    WebSocket.connect('wss://127.0.0.1:$port', customClient: anyCertificate());
+
 void main() {
   // 用埠 0 讓系統挑空的埠，避免跟這台機器上其他程式衝突。
   late WebSocketSignalServer server;
@@ -15,7 +24,7 @@ void main() {
   /// 一個扮演鄉民端的連線，把收到的訊息依序記下來。
   Future<({WebSocket socket, List<SignalMessage> received, Future<void> done})>
   connect(int port) async {
-    final socket = await WebSocket.connect('ws://127.0.0.1:$port');
+    final socket = await openSocket(port);
     final received = <SignalMessage>[];
     final done = socket
         .map((raw) => SignalMessage.decode(raw as String))
@@ -135,10 +144,7 @@ void main() {
   test('停止之後連不上', () async {
     final port = await server.start(boardName: '教室白板');
     await server.stop();
-    expect(
-      WebSocket.connect('ws://127.0.0.1:$port'),
-      throwsA(isA<SocketException>()),
-    );
+    expect(connect(port), throwsA(isA<SocketException>()));
   });
 
   test('想用的埠被佔用時改用別的埠', () async {
@@ -162,13 +168,106 @@ void main() {
     expect((viewer.received.single as HelloMessage).name, '第二次');
   });
 
+  group('連線有加密', () {
+    test('線路上攔到的資料裡找不到看板名稱、鄉民名稱、配對碼', () async {
+      final port = await server.start(boardName: '教室白板機密');
+      // 在中間架一個只會轉送的中繼站，把兩個方向經過的位元組都記下來，
+      // 就像有人在同一個網路上監聽。
+      final seen = <int>[];
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final relayed = <Socket>[];
+      relay.listen((client) async {
+        final upstream = await Socket.connect('127.0.0.1', port);
+        relayed.addAll([client, upstream]);
+        // 測試收尾時兩頭會被硬關掉，那時的錯誤不是這個測試要看的。
+        unawaited(client.done.catchError((Object _) {}));
+        unawaited(upstream.done.catchError((Object _) {}));
+        client.listen(
+          (data) {
+            seen.addAll(data);
+            upstream.add(data);
+          },
+          onDone: upstream.destroy,
+          onError: (_) => upstream.destroy(),
+        );
+        upstream.listen(
+          (data) {
+            seen.addAll(data);
+            client.add(data);
+          },
+          onDone: client.destroy,
+          onError: (_) => client.destroy(),
+        );
+      });
+      final received = <ViewerMessage>[];
+      server.messages.listen(received.add);
+
+      final socket = await openSocket(relay.port);
+      final hello = SignalMessage.decode(await socket.first as String);
+      // 連線本身是通的：兩邊都收得到對方的訊息。
+      expect((hello as HelloMessage).name, '教室白板機密');
+      final again = await openSocket(relay.port);
+      again.add(const JoinMessage(name: '阿明不公開', code: '864209').encode());
+      // 經過中繼站多繞一段，等到看板端真的收到為止（最多兩秒）。
+      for (var i = 0; i < 100 && received.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect((received.single.message as JoinMessage).name, '阿明不公開');
+
+      final wire = latin1.decode(seen, allowInvalid: true);
+      final utf8Wire = utf8.decode(seen, allowMalformed: true);
+      expect(seen.length, greaterThan(200));
+      for (final secret in ['教室白板機密', '阿明不公開', '864209', '"type"']) {
+        expect(utf8Wire.contains(secret), isFalse, reason: secret);
+        expect(wire.contains(secret), isFalse, reason: secret);
+      }
+      await again.close();
+      await relay.close();
+      for (final socket in relayed) {
+        socket.destroy();
+      }
+    });
+
+    test('不加密的連線連不進來', () async {
+      final port = await server.start(boardName: '教室白板');
+
+      await expectLater(
+        WebSocket.connect('ws://127.0.0.1:$port'),
+        throwsA(anything),
+      );
+    });
+
+    test('每次註冊都換一張憑證', () async {
+      final seenCertificates = <String>[];
+      Future<void> look(int port) async {
+        final client = HttpClient()
+          ..badCertificateCallback = (certificate, _, _) {
+            seenCertificates.add(certificate.pem);
+            return true;
+          };
+        final socket = await WebSocket.connect(
+          'wss://127.0.0.1:$port',
+          customClient: client,
+        );
+        await socket.close();
+      }
+
+      await look(await server.start(boardName: '第一次'));
+      await look(await server.start(boardName: '第二次'));
+
+      expect(seenCertificates, hasLength(2));
+      expect(seenCertificates[0], isNot(seenCertificates[1]));
+    });
+  });
+
   group('不該進來的連線', () {
     test('從網頁發出的連線（帶 Origin）被拒絕', () async {
       final port = await server.start(boardName: '教室白板');
 
       await expectLater(
         WebSocket.connect(
-          'ws://127.0.0.1:$port',
+          'wss://127.0.0.1:$port',
+          customClient: anyCertificate(),
           headers: {'Origin': 'https://example.com'},
         ),
         throwsA(isA<WebSocketException>()),
@@ -182,10 +281,7 @@ void main() {
       await connect(port);
       await settle();
 
-      await expectLater(
-        WebSocket.connect('ws://127.0.0.1:$port'),
-        throwsA(isA<WebSocketException>()),
-      );
+      await expectLater(connect(port), throwsA(isA<WebSocketException>()));
 
       await first.socket.close();
       await settle();

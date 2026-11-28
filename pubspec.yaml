@@ -16,6 +16,7 @@ dependencies:
   shared_preferences: ^2.5.6
   flutter_webrtc: ^1.6.3
   wakelock_plus: ^1.8.2
+  basic_utils: ^5.8.2
 
 dev_dependencies:
   flutter_test:
