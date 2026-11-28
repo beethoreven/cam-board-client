@@ -236,7 +236,8 @@ void main() {
       h.camera.failOnOpen = true;
       await h.join('mac-1');
 
-      expect(h.server.dismissed['mac-1'], ByeReason.boardStopped);
+      // 照實說是鏡頭開不了，不是「不給看了」。
+      expect(h.server.dismissed['mac-1'], ByeReason.cameraUnavailable);
       expect(h.controller.state, BoardState.waiting);
     });
 
@@ -1000,6 +1001,75 @@ void main() {
       expect(notices, ['阿明抄錄了這個內容']);
     });
 
+    test('接回時說「我在抄錄」：開始抄錄的訊息沒送到也照樣把照片給它', () async {
+      await h.join('mac-1', name: '阿明', session: 's1');
+
+      h.server.receive(
+        'new-socket',
+        const ResumeMessage(session: 's1', recording: true),
+      );
+      await pumpEventQueue();
+      await h.controller.takeShot();
+
+      expect(h.server.sent['mac-1']!.whereType<ShotMessage>(), hasLength(1));
+    });
+
+    test('接回時說「我沒在抄錄」：抄錄完了的訊息沒送到也不再給它照片、不再補送', () async {
+      await h.joinRecording('mac-1', name: '阿明', session: 's1');
+      await h.controller.takeShot();
+      h.server.sent['mac-1']!.clear();
+
+      h.server.receive(
+        'new-socket',
+        const ResumeMessage(session: 's1', recording: false),
+      );
+      await pumpEventQueue();
+      await h.controller.takeShot();
+
+      expect(h.server.sent['mac-1']!.whereType<ShotMessage>(), isEmpty);
+    });
+
+    test('接回時沒說有沒有在抄錄：維持原狀', () async {
+      await h.joinRecording('mac-1', name: '阿明', session: 's1');
+
+      h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+      await pumpEventQueue();
+      await h.controller.takeShot();
+
+      expect(h.server.sent['mac-1']!.whereType<ShotMessage>(), hasLength(1));
+    });
+
+    test('抄錄完了之後接回：上一次沒確認的照片不會被補送', () async {
+      await h.joinRecording('mac-1', name: '阿明', session: 's1');
+      await h.controller.takeShot();
+      h.server.receive('mac-1', const RecordStopMessage());
+      h.server.receive('mac-1', const RecordStartMessage());
+      await pumpEventQueue();
+      h.server.sent['mac-1']!.clear();
+
+      h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+      await pumpEventQueue();
+
+      expect(h.server.sent['mac-1']!.whereType<ShotMessage>(), isEmpty);
+    });
+
+    test('已經在看的連線要接回別人的觀看：結束它，不留下沒人的鄉民端', () async {
+      await h.join('mac-1', session: 's1');
+      await h.join('mac-2', session: 's2');
+
+      h.server.receive('mac-2', const ResumeMessage(session: 's1'));
+      await pumpEventQueue();
+
+      expect(h.server.adopted, isEmpty);
+      expect(h.server.dismissed['mac-2'], ByeReason.boardStopped);
+      expect(h.controller.viewerCount, 1);
+      expect(h.links[1].closed, isTrue);
+      // 剩下的那位走了，鏡頭要關得掉。
+      h.server.receive('mac-1', const ByeMessage(ByeReason.viewerLeft));
+      await pumpEventQueue();
+      expect(h.camera.isOpen, isFalse);
+    });
+
     test('不認得的代號：請它從頭來，不影響其他人', () async {
       await h.join('mac-1', session: 's1');
       h.server.receive('new-socket', const ResumeMessage(session: '別人的'));
@@ -1115,6 +1185,68 @@ void main() {
       });
     });
 
+    test('視訊連線斷了、15 秒都沒要求重建：當成離開，鏡頭關掉', () {
+      fakeAsync((async) {
+        h.controller.register('教室白板');
+        async.flushMicrotasks();
+        h.server.receive('mac-1', const JoinMessage(session: 's1'));
+        async.flushMicrotasks();
+        h.server.receive('mac-1', const AnswerMessage(sdp: 'v=0'));
+        async.flushMicrotasks();
+        h.links.single.lose();
+        async.elapse(const Duration(seconds: 14));
+        expect(h.controller.viewerCount, 1, reason: '還在等它要求重建');
+
+        async.elapse(const Duration(seconds: 2));
+
+        expect(h.controller.viewerCount, 0);
+        expect(h.server.dismissed['mac-1'], ByeReason.boardStopped);
+        expect(h.camera.isOpen, isFalse);
+      });
+    });
+
+    test('視訊連線斷了、期限內要求重建：照常繼續，之後不會被結束', () {
+      fakeAsync((async) {
+        h.controller.register('教室白板');
+        async.flushMicrotasks();
+        h.server.receive('mac-1', const JoinMessage(session: 's1'));
+        async.flushMicrotasks();
+        h.server.receive('mac-1', const AnswerMessage(sdp: 'v=0'));
+        async.flushMicrotasks();
+        h.links.single.lose();
+        async.elapse(const Duration(seconds: 6));
+        h.server.receive('mac-1', const VideoRestartMessage());
+        async.flushMicrotasks();
+        h.server.receive('mac-1', const AnswerMessage(sdp: 'v=0'));
+        async.elapse(const Duration(seconds: 60));
+
+        expect(h.controller.viewerCount, 1);
+        expect(h.server.dismissed, isEmpty);
+      });
+    });
+
+    test('放棄之後它才回報收到：補上「抄錄了」的提示', () {
+      fakeAsync((async) {
+        final notices = <String>[];
+        h.controller.notices.listen(notices.add);
+        h.controller.register('教室白板');
+        async.flushMicrotasks();
+        h.server.receive('mac-1', const JoinMessage(name: '阿明', session: 's1'));
+        async.flushMicrotasks();
+        h.server.receive('mac-1', const AnswerMessage(sdp: 'v=0'));
+        h.server.receive('mac-1', const RecordStartMessage());
+        async.flushMicrotasks();
+        h.controller.takeShot();
+        async.elapse(const Duration(seconds: 11));
+        expect(notices, ['阿明沒收到這張，請再拍一次']);
+
+        h.server.receive('mac-1', const ShotReceivedMessage(id: 1));
+        async.flushMicrotasks();
+
+        expect(notices, ['阿明沒收到這張，請再拍一次', '阿明抄錄了這個內容']);
+      });
+    });
+
     test('連線斷掉後 10 秒都沒接回來：當成離開', () {
       fakeAsync((async) {
         h.controller.register('教室白板');
@@ -1162,10 +1294,6 @@ void main() {
         async.elapse(const Duration(seconds: 2));
 
         expect(notices, ['阿明沒收到這張，請再拍一次']);
-        // 放棄之後才回報的不算數。
-        h.server.receive('mac-1', const ShotReceivedMessage(id: 1));
-        async.flushMicrotasks();
-        expect(notices, hasLength(1));
       });
     });
 

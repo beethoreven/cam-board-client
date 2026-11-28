@@ -47,7 +47,23 @@ class WebSocketSignalServer implements SignalServer {
     this.preferredPort = defaultBoardPort,
     this.maxViewers = 16,
     this.silenceTimeout = const Duration(seconds: 10),
+    this.lanAddresses = _lanAddresses,
   });
+
+  /// 這支手機現在在區域網路（Wi-Fi、熱點）上的位址，用來判斷連進來的對方
+  /// 是不是從同一類網路來的（規則在 core 的 [isLanPeer]）。
+  final Future<List<String>> Function() lanAddresses;
+
+  static Future<List<String>> _lanAddresses() async {
+    final interfaces = await NetworkInterface.list(
+      type: InternetAddressType.IPv4,
+    );
+    return lanAddressesOf([
+      for (final interface in interfaces)
+        for (final address in interface.addresses)
+          (interfaceName: interface.name, address: address.address),
+    ]);
+  }
 
   /// 一則文字訊息最多多長。最大的是連線資訊，通常幾千個字。
   static const maxMessageLength = 64 * 1024;
@@ -93,7 +109,10 @@ class WebSocketSignalServer implements SignalServer {
     String boardName,
   ) async {
     try {
-      final refusal = _refusal(request);
+      var refusal = _refusal(request);
+      if (refusal == null && !await _fromOurLan(request)) {
+        refusal = HttpStatus.forbidden;
+      }
       if (refusal != null) {
         request.response.statusCode = refusal;
         await request.response.close();
@@ -119,6 +138,21 @@ class WebSocketSignalServer implements SignalServer {
     } catch (_) {
       // 交握到一半對方就斷了之類的：這一條不算，不影響其他連線。
     }
+  }
+
+  /// 對方是不是從我們所在的區域網路來的。
+  Future<bool> _fromOurLan(HttpRequest request) async {
+    final remote = request.connectionInfo?.remoteAddress.address;
+    if (remote == null) return false;
+    List<String>? ours;
+    try {
+      ours = await lanAddresses();
+    } catch (_) {
+      // 讀不到自己的位址時不多擋，維持「私有網段就收」。
+    }
+    // 自己一個區域網路位址都沒有（剛換網路的那一下）也不多擋。
+    if (ours != null && ours.isEmpty) ours = null;
+    return isLanPeer(remote, localAddresses: ours);
   }
 
   /// 這個連線要求該不該拒絕。要拒絕時回傳 HTTP 狀態碼，可以收時回傳 null。

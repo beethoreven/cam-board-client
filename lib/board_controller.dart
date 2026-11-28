@@ -25,6 +25,7 @@ class BoardController extends ChangeNotifier {
     this._cameraOpenTimeout = const Duration(seconds: 10),
     this._resumeGrace = resumeGrace,
     this._shotGiveUpAfter = shotGiveUpAfter,
+    this._videoRestartGrace = videoRestartGrace,
   }) {
     _messages = _server.messages.listen((incoming) {
       final message = incoming.message;
@@ -73,6 +74,10 @@ class BoardController extends ChangeNotifier {
   /// 鄉民端的連線斷掉之後，這麼久之內還讓它接回來。
   final Duration _resumeGrace;
   final Map<String, Timer> _graceTimers = {};
+
+  /// 鄉民端的視訊連線斷掉之後，等它要求重建最多等多久。
+  final Duration _videoRestartGrace;
+  final Map<String, Timer> _videoTimers = {};
 
   /// 一張照片送出後這麼久還沒被確認就放棄。
   final Duration _shotGiveUpAfter;
@@ -499,7 +504,7 @@ class BoardController extends ChangeNotifier {
       case RecordStartMessage():
         _recorders.started(viewerId);
       case RecordStopMessage():
-        _recorders.stopped(viewerId);
+        _recordingStopped(viewerId);
       case ShotReceivedMessage(:final id):
         _traceShotConfirmed(viewerId, id);
         _giveUpTimers.remove('$viewerId#$id')?.cancel();
@@ -525,6 +530,13 @@ class BoardController extends ChangeNotifier {
     }
   }
 
+  /// 鄉民端抄錄完了：它還沒回報的照片不再等，也不再補送。
+  void _recordingStopped(String viewerId) {
+    _recorders.stopped(viewerId);
+    _cancelGiveUps(viewerId);
+    _dropShotTraces(viewerId);
+  }
+
   Future<void> _viewerJoined(String viewerId, JoinMessage join) async {
     if (state == BoardState.unregistered || _links.containsKey(viewerId)) {
       return;
@@ -537,7 +549,15 @@ class BoardController extends ChangeNotifier {
       // 第一個鄉民端來才開鏡頭，最後一個走就關：沒人在看時不耗電、不發熱。
       // （2026-11-27 試過註冊就開，量不到好處，放著七小時電量從 81% 掉到 47%，改回來。）
       final wasOpen = _camera.isOpen;
-      await _openCamera();
+      try {
+        await _openCamera();
+      } catch (e) {
+        debugPrint('鄉民端 $viewerId 加入時鏡頭開不了：$e');
+        // 多半是註冊之後相機權限被收回。照實告訴它，不要說成「不給看了」。
+        await _server.dismiss(viewerId, ByeReason.cameraUnavailable);
+        await _viewerGone(viewerId);
+        return;
+      }
       // 鏡頭剛開：把對焦套回這次註冊期間的狀態（開關、鎖住的距離）。
       // 不等它做完：對焦最多要三秒，鄉民端等不到連線資訊會以為看板端沒回應。
       if (!wasOpen) unawaited(_applyFocus(_focus.afterCameraOpened()));
@@ -584,6 +604,7 @@ class BoardController extends ChangeNotifier {
     try {
       if (!_camera.isOpen) await _openCamera();
       final link = await _createLink();
+      _videoTimers.remove(viewerId)?.cancel();
       // 先換上新的再關舊的：舊的關掉時會回報「斷了」，那時它已經不是現役的那一條。
       _links[viewerId] = link;
       await old.close();
@@ -609,9 +630,27 @@ class BoardController extends ChangeNotifier {
       return;
     }
     if (socketId == viewerId) return;
+    if (_links.containsKey(socketId)) {
+      // 這條連線自己已經是一位鄉民端了，不能再變成另一位：變過去之後，它原本
+      // 那一筆就沒有人會清，鏡頭關不掉、人數也永遠多一個。正常的鄉民端不會這樣做。
+      debugPrint('連線 $socketId 已經在看了，卻要接回 $viewerId 的觀看');
+      await _server.dismiss(socketId, ByeReason.boardStopped);
+      await _viewerGone(socketId);
+      return;
+    }
     debugPrint('鄉民端 $viewerId 換了一條新的連線接回來');
     _graceTimers.remove(viewerId)?.cancel();
     _server.adopt(viewerId: viewerId, from: socketId);
+    // 換連線的那一下，「我要抄錄」「抄錄完了」可能沒送到：以它現在說的為準。
+    final recording = resume.recording;
+    if (recording != null && recording != _recorders.isRecording(viewerId)) {
+      debugPrint('鄉民端 $viewerId 接回時說它${recording ? '正在' : '沒有在'}抄錄，照它說的更新');
+      if (recording) {
+        _recorders.started(viewerId);
+      } else {
+        _recordingStopped(viewerId);
+      }
+    }
     // 「你給我拿啊」：還沒確認的照片再給一次。
     for (final shot in _recorders.resend(viewerId)) {
       debugPrint('照片 ${shot.id} 補送給 $viewerId（第 ${shot.resends} 次）');
@@ -646,6 +685,18 @@ class BoardController extends ChangeNotifier {
     if (!identical(_links[viewerId], link)) return;
     if (_sessions.containsValue(viewerId)) {
       debugPrint('鄉民端 $viewerId 的視訊連線斷了，等它要求重建');
+      // 等太久它都沒有要求（它那邊卡住了，或其實已經沒在看）就結束它，
+      // 不能讓鏡頭為了一條沒有畫面的連線一直開著。
+      _videoTimers.remove(viewerId)?.cancel();
+      _videoTimers[viewerId] = Timer(
+        _videoRestartGrace,
+        () => _serial(() async {
+          _videoTimers.remove(viewerId);
+          if (!identical(_links[viewerId], link)) return;
+          debugPrint('鄉民端 $viewerId 一直沒有要求重建視訊，當成離開');
+          await _viewerLost(viewerId, link);
+        }),
+      );
       return;
     }
     await _viewerLost(viewerId, link);
@@ -686,6 +737,7 @@ class BoardController extends ChangeNotifier {
   Future<void> _viewerGone(String viewerId) async {
     _answerTimers.remove(viewerId)?.cancel();
     _graceTimers.remove(viewerId)?.cancel();
+    _videoTimers.remove(viewerId)?.cancel();
     _cancelGiveUps(viewerId);
     _sessions.removeWhere((_, id) => id == viewerId);
     _dropShotTraces(viewerId);
@@ -707,11 +759,16 @@ class BoardController extends ChangeNotifier {
     _sessions.clear();
     _cancelGiveUps();
     _dropShotTraces();
-    for (final timer in [..._answerTimers.values, ..._graceTimers.values]) {
+    for (final timer in [
+      ..._answerTimers.values,
+      ..._graceTimers.values,
+      ..._videoTimers.values,
+    ]) {
       timer.cancel();
     }
     _answerTimers.clear();
     _graceTimers.clear();
+    _videoTimers.clear();
     for (final link in links) {
       await link.close();
     }
@@ -748,6 +805,7 @@ class BoardController extends ChangeNotifier {
     for (final timer in [
       ..._answerTimers.values,
       ..._graceTimers.values,
+      ..._videoTimers.values,
       ..._giveUpTimers.values,
     ]) {
       timer.cancel();
