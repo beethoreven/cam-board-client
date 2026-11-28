@@ -26,6 +26,7 @@ class BoardController extends ChangeNotifier {
     this._resumeGrace = resumeGrace,
     this._shotGiveUpAfter = shotGiveUpAfter,
     this._videoRestartGrace = videoRestartGrace,
+    this._newPairingCode = newPairingCode,
   }) {
     _messages = _server.messages.listen((incoming) {
       final message = incoming.message;
@@ -56,6 +57,11 @@ class BoardController extends ChangeNotifier {
   final BoardSession _session = BoardSession();
   final FocusControl _focus = FocusControl();
   final BoardRecorders _recorders = BoardRecorders();
+
+  /// 「需要配對碼」的開關與檢查（規則在 core 的 `pairing.dart`）。
+  final PairingGate _pairing = PairingGate();
+  final String Function() _newPairingCode;
+  final Stopwatch _pairingClock = Stopwatch()..start();
   final _notices = StreamController<String>.broadcast();
   final Map<String, ViewerLink> _links = {};
   Timer? _tapHoldTimer;
@@ -147,6 +153,24 @@ class BoardController extends ChangeNotifier {
   double get zoom => _zoom;
   double _zoom = minZoom;
   double _zoomAtPinchStart = minZoom;
+
+  /// 「需要配對碼」開關。App 每次開啟都是關的；註冊、撤銷註冊不會動到它。
+  bool get pairingOn => _pairing.on;
+
+  /// 目前的配對碼，要顯示在畫面上給鄉民端輸入。開關關著時是 null。
+  String? get pairingCode => _pairing.code;
+
+  /// 切換「需要配對碼」。每次打開都換一組新的；已經在看的鄉民端不受影響。
+  void setPairing(bool on) {
+    if (on == _pairing.on) return;
+    if (on) {
+      _pairing.turnOn(_newPairingCode());
+    } else {
+      _pairing.turnOff();
+    }
+    debugPrint('需要配對碼：${on ? '開' : '關'}');
+    notifyListeners();
+  }
 
   /// 「自動對焦」開關。每次註冊後都是開的。
   bool get autoFocus => _focus.autoFocus;
@@ -543,6 +567,17 @@ class BoardController extends ChangeNotifier {
     }
     if (!join.isCompatible) {
       await _server.dismiss(viewerId, ByeReason.versionMismatch);
+      return;
+    }
+    // 有要求配對碼時，帶對了才往下做（才開鏡頭、才建連線）。
+    final pairing = _pairing.check(join.code, _pairingClock.elapsed);
+    if (pairing != PairingResult.ok) {
+      debugPrint('鄉民端 $viewerId 的配對碼沒過：${pairing.name}');
+      await _server.dismiss(viewerId, switch (pairing) {
+        PairingResult.missing => ByeReason.pairingRequired,
+        PairingResult.locked => ByeReason.pairingLocked,
+        _ => ByeReason.pairingWrong,
+      });
       return;
     }
     try {

@@ -888,6 +888,89 @@ void main() {
     });
   });
 
+  group('需要配對碼', () {
+    setUp(() async {
+      await h.controller.register('教室白板');
+    });
+
+    Future<void> joinWith(String viewerId, String code) async {
+      h.server.receive(viewerId, JoinMessage(name: '阿明', code: code));
+      await pumpEventQueue();
+    }
+
+    test('預設是關的：不用配對碼就能看', () async {
+      expect(h.controller.pairingOn, isFalse);
+      expect(h.controller.pairingCode, isNull);
+      await joinWith('mac-1', '');
+
+      expect(h.controller.viewerCount, 1);
+    });
+
+    test('打開：畫面上有配對碼；沒帶的鄉民端被請去輸入，鏡頭不開', () async {
+      h.controller.setPairing(true);
+      expect(h.controller.pairingCode, '123456');
+
+      await joinWith('mac-1', '');
+
+      expect(h.server.dismissed['mac-1'], ByeReason.pairingRequired);
+      expect(h.controller.viewerCount, 0);
+      expect(h.camera.isOpen, isFalse);
+      expect(h.links, isEmpty);
+    });
+
+    test('帶錯的不給看，帶對的照常加入', () async {
+      h.controller.setPairing(true);
+      await joinWith('mac-1', '000000');
+      await joinWith('mac-2', '123456');
+
+      expect(h.server.dismissed['mac-1'], ByeReason.pairingWrong);
+      expect(h.server.dismissed.containsKey('mac-2'), isFalse);
+      expect(h.controller.viewerCount, 1);
+    });
+
+    test('連續錯 10 次之後，帶對了也先不收', () async {
+      h.controller.setPairing(true);
+      for (var i = 0; i < 10; i++) {
+        await joinWith('guess-$i', '000000');
+      }
+      await joinWith('mac-1', '123456');
+
+      expect(h.server.dismissed['mac-1'], ByeReason.pairingLocked);
+      expect(h.controller.viewerCount, 0);
+    });
+
+    test('打開時已經在看的鄉民端不受影響，換連線也接得回來', () async {
+      await h.join('mac-1', session: 's1');
+      h.controller.setPairing(true);
+      h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+      await pumpEventQueue();
+
+      expect(h.controller.viewerCount, 1);
+      expect(h.server.dismissed, isEmpty);
+    });
+
+    test('關掉再打開會換一組；關著的時候不用配對碼', () async {
+      h.controller.setPairing(true);
+      h.controller.setPairing(false);
+      expect(h.controller.pairingCode, isNull);
+      await joinWith('mac-1', '');
+      expect(h.controller.viewerCount, 1);
+
+      h.controller.setPairing(true);
+      expect(h.controller.pairingCode, '222222');
+      await joinWith('mac-2', '123456');
+      expect(h.server.dismissed['mac-2'], ByeReason.pairingWrong);
+    });
+
+    test('撤銷註冊再註冊：開關和配對碼都不變', () async {
+      h.controller.setPairing(true);
+      await h.controller.unregister();
+      await h.controller.register('教室白板');
+
+      expect(h.controller.pairingCode, '123456');
+    });
+  });
+
   group('鏡頭跟著鄉民端開關', () {
     setUp(() => h.controller.register('教室白板'));
 

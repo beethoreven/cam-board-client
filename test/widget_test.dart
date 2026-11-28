@@ -55,6 +55,20 @@ void main() {
       expect(h.advertiser.advertisedName, '教室白板');
     });
 
+    testWidgets('「需要配對碼」預設關；打開後顯示配對碼，註冊後也看得到', (tester) async {
+      await pumpApp(tester);
+      expect(find.text('需要配對碼'), findsOneWidget);
+      expect(find.byKey(const Key('pairingCode')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('pairing')));
+      await tester.pump();
+      expect(find.text('123456'), findsOneWidget);
+
+      await register(tester);
+      expect(find.text('123456'), findsOneWidget);
+      expect(find.text('需要配對碼'), findsOneWidget);
+    });
+
     testWidgets('名字空白時顯示原因，留在輸入畫面', (tester) async {
       await pumpApp(tester);
       await tester.tap(find.text('註冊'));

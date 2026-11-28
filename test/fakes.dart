@@ -298,6 +298,9 @@ class Harness {
   /// 鄉民端的連線斷掉後多久之內還讓它接回來。
   Duration resumeGrace = const Duration(seconds: 10);
 
+  /// 之後每次打開「需要配對碼」會拿到的配對碼，照順序。
+  final List<String> pairingCodes = ['123456', '222222', '333333'];
+
   /// 一張照片多久沒被確認就放棄。
   Duration shotGiveUpAfter = const Duration(seconds: 10);
 
@@ -305,6 +308,7 @@ class Harness {
     answerTimeout: answerTimeout,
     resumeGrace: resumeGrace,
     shotGiveUpAfter: shotGiveUpAfter,
+    newPairingCode: () => pairingCodes.removeAt(0),
     advertiser: advertiser,
     server: server,
     nameStore: store,

@@ -122,6 +122,8 @@ class _RegisterFormState extends State<_RegisterForm> {
           onPressed: controller.busy ? null : _submit,
           child: const Text('註冊'),
         ),
+        const SizedBox(height: 16),
+        _Pairing(controller: controller),
       ],
     );
   }
@@ -161,11 +163,46 @@ class _Registered extends StatelessWidget {
             textAlign: TextAlign.center,
           ),
         ],
+        const SizedBox(height: 24),
+        _Pairing(controller: controller),
         const Spacer(),
         OutlinedButton(
           onPressed: controller.busy ? null : controller.unregister,
           child: const Text('撤銷註冊'),
         ),
+      ],
+    );
+  }
+}
+
+/// 「需要配對碼」開關；開著時把配對碼顯示出來，鄉民端要照著輸入。
+class _Pairing extends StatelessWidget {
+  const _Pairing({required this.controller});
+
+  final BoardController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final code = controller.pairingCode;
+    return Column(
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Text('需要配對碼'),
+            Switch(
+              key: const Key('pairing'),
+              value: controller.pairingOn,
+              onChanged: controller.setPairing,
+            ),
+          ],
+        ),
+        if (code != null)
+          SelectableText(
+            code,
+            key: const Key('pairingCode'),
+            style: Theme.of(context).textTheme.headlineSmall,
+          ),
       ],
     );
   }
@@ -187,6 +224,8 @@ class _Showing extends StatelessWidget {
           style: Theme.of(context).textTheme.titleMedium,
           textAlign: TextAlign.center,
         ),
+        if (controller.pairingCode case final code?)
+          Text('配對碼：$code', textAlign: TextAlign.center),
         const SizedBox(height: 12),
         Expanded(
           child: LayoutBuilder(
