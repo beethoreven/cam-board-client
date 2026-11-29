@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:cam_board_core/cam_board_core.dart';
 
+import 'guarded_socket.dart';
 import 'tls_identity.dart';
 
 /// 某個鄉民端送來的一則訊息。
@@ -43,11 +44,13 @@ abstract interface class SignalServer {
 ///
 /// 伺服器開在區域網路上，誰都連得到，所以進門前先擋幾種不該出現的連線：
 /// 從網頁發出的（瀏覽器會帶 `Origin`，鄉民端不會）、不是從區域網路來的、
-/// 以及超過 [maxViewers] 的。連上之後一直不說話的、送來超大訊息的也會被關掉。
+/// 超過 [maxViewers] 的、
+/// 以及同一個位址超過 [maxPerAddress] 的。連上之後一直不說話的、送來超大訊息的也會被關掉。
 class WebSocketSignalServer implements SignalServer {
   WebSocketSignalServer({
     this.preferredPort = defaultBoardPort,
     this.maxViewers = 16,
+    this.maxPerAddress = 4,
     this.silenceTimeout = const Duration(seconds: 10),
     this.lanAddresses = _lanAddresses,
     this.newContext = newServerContext,
@@ -74,8 +77,8 @@ class WebSocketSignalServer implements SignalServer {
   /// 一則文字訊息最多多長。最大的是連線資訊，通常幾千個字。
   static const maxMessageLength = 64 * 1024;
 
-  /// 一個資料框最多幾個 bytes。一則訊息最長 [maxMessageLength] 個字，
-  /// 每個字最多佔 4 個 bytes。
+  /// 一則訊息在連線上最多幾個 bytes（不管拆成幾個資料框）。
+  /// 一則訊息最長 [maxMessageLength] 個字，每個字最多佔 4 個 bytes。
   static const maxFrameBytes = maxMessageLength * 4;
 
   /// 多久確認一次對方還在。對方沒回應時連線會被關掉，看板端才知道它走了。
@@ -86,6 +89,19 @@ class WebSocketSignalServer implements SignalServer {
 
   /// 同時最多幾條連線（包含只是來確認看板名稱的）。
   final int maxViewers;
+
+  /// 同一個位址同時最多幾條連線。
+  ///
+  /// 沒有這一條的話，同一個網路上的一台裝置開滿 [maxViewers] 條連線、
+  /// 每條都定時說一句話，別人就全部連不進來。一個正常的鄉民端同時最多用到三條：
+  /// 觀看的那一條、卡住時換的新連線（舊的還沒關掉的那一下）、
+  /// 以及重新確認看板名稱的短連線。
+  final int maxPerAddress;
+
+  /// 每個位址現在佔了幾條連線，從決定收它的那一刻算到連線真的關掉為止
+  /// （包含還在交握的）。用 [_peers] 來數的話，交握到一半的不算，
+  /// 同時湧進來的連線會一起通過檢查。
+  final Map<String, int> _inUse = {};
 
   /// 連上之後這麼久都沒送過一則看得懂的訊息，就關掉。
   final Duration silenceTimeout;
@@ -118,29 +134,48 @@ class WebSocketSignalServer implements SignalServer {
     HttpRequest request,
     String boardName,
   ) async {
+    // 已經替這條連線佔了名額的位址；交握沒成功時要還回去。
+    String? held;
     try {
       var refusal = _refusal(request);
       if (refusal == null && !await _fromOurLan(request)) {
         refusal = HttpStatus.forbidden;
       }
+      // 名額在所有要等的檢查都做完之後才看，看完馬上佔住，中間不能再等任何東西。
+      final address = request.connectionInfo?.remoteAddress.address ?? '';
+      refusal ??= _noRoom(address);
       if (refusal != null) {
         request.response.statusCode = refusal;
         await request.response.close();
         return;
       }
-      // 一個資料框超過這個大小，讀到它的開頭就直接斷線，不會先把內容收進記憶體。
-      // 不設的話，同一個網路上的人可以送一則很大的訊息把手機的記憶體吃光。
-      final socket = await WebSocketTransformer.upgrade(
+      _inUse[address] = (_inUse[address] ?? 0) + 1;
+      held = address;
+      // 一則訊息超過這個大小，讀到讓它超過的那個資料框的開頭就直接斷線，
+      // 不會先把內容收進記憶體；拆成很多個小資料框送也一樣（見 guarded_socket.dart）。
+      // 不擋的話，同一個網路上的人可以送一則很大的訊息把手機的記憶體吃光。
+      final socket = await upgradeGuarded(
         request,
-        maxPayloadLength: maxFrameBytes,
+        maxMessageBytes: maxFrameBytes,
       );
+      // 名額跟著連線走：不管是誰關的、怎麼關的，關掉了才還。
+      held = null;
+      var freed = false;
+      void free() {
+        if (freed) return;
+        freed = true;
+        _release(address);
+      }
+
+      unawaited(socket.done.catchError((Object _) {}).whenComplete(free));
       // 交握的這段時間看板可能已經撤銷註冊了。
       if (!identical(_server, server)) {
+        free();
         await socket.close();
         return;
       }
       socket.pingInterval = _pingInterval;
-      final peer = _Peer(socket, 'viewer-${_nextId++}');
+      final peer = _Peer(socket, 'viewer-${_nextId++}', free);
       _peers[peer.id] = peer;
       peer.silence = Timer(silenceTimeout, () => _close(peer));
       socket.add(HelloMessage(name: boardName).encode());
@@ -152,6 +187,26 @@ class WebSocketSignalServer implements SignalServer {
       );
     } catch (_) {
       // 交握到一半對方就斷了之類的：這一條不算，不影響其他連線。
+      if (held != null) _release(held);
+    }
+  }
+
+  /// 還有沒有名額給 [address]。沒有時回傳要回覆的 HTTP 狀態碼。
+  int? _noRoom(String address) {
+    final total = _inUse.values.fold(0, (sum, count) => sum + count);
+    if (total >= maxViewers) return HttpStatus.serviceUnavailable;
+    if ((_inUse[address] ?? 0) >= maxPerAddress) {
+      return HttpStatus.serviceUnavailable;
+    }
+    return null;
+  }
+
+  void _release(String address) {
+    final left = (_inUse[address] ?? 0) - 1;
+    if (left > 0) {
+      _inUse[address] = left;
+    } else {
+      _inUse.remove(address);
     }
   }
 
@@ -180,7 +235,6 @@ class WebSocketSignalServer implements SignalServer {
     if (request.headers.value('origin') != null) return HttpStatus.forbidden;
     final remote = request.connectionInfo?.remoteAddress.address;
     if (remote == null || !isLanPeer(remote)) return HttpStatus.forbidden;
-    if (_peers.length >= maxViewers) return HttpStatus.serviceUnavailable;
     return null;
   }
 
@@ -230,7 +284,9 @@ class WebSocketSignalServer implements SignalServer {
     _peers[viewerId] = fresh;
     if (stale != null) {
       stale.silence?.cancel();
-      // 舊的那條多半已經卡住，正常的關閉流程可能等不到對方回應，這裡不等它。
+      // 舊的那條多半已經卡住，正常的關閉流程可能等不到對方回應，這裡不等它，
+      // 名額也現在就還：等它真的關掉的話，連續換幾次連線就會把自己擋在外面。
+      stale.free();
       unawaited(stale.socket.close().catchError((Object _) {}));
     }
   }
@@ -280,7 +336,10 @@ class WebSocketSignalServer implements SignalServer {
 
 /// 一條連進來的連線，以及它目前代表哪一位鄉民端。
 class _Peer {
-  _Peer(this.socket, this.id);
+  _Peer(this.socket, this.id, this.free);
+
+  /// 把這條連線佔的名額還回去。重複呼叫只算一次。
+  final void Function() free;
 
   final WebSocket socket;
 

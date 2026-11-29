@@ -321,6 +321,57 @@ void main() {
       expect(third.received.single, isA<HelloMessage>());
     });
 
+    test('同一個位址佔不滿全部的名額，有一條關掉之後又連得進來', () async {
+      server = WebSocketSignalServer(
+        preferredPort: 0,
+        maxViewers: 16,
+        maxPerAddress: 2,
+      );
+      final port = await server.start(boardName: '教室白板');
+      final first = await connect(port);
+      await connect(port);
+      await settle();
+
+      await expectLater(connect(port), throwsA(isA<WebSocketException>()));
+
+      await first.socket.close();
+      await settle();
+      final third = await connect(port);
+      await settle();
+      expect(third.received.single, isA<HelloMessage>());
+    });
+
+    test('同時湧進來的連線不會一起通過名額檢查', () async {
+      server = WebSocketSignalServer(preferredPort: 0, maxPerAddress: 2);
+      final port = await server.start(boardName: '教室白板');
+
+      final results = await Future.wait([
+        for (var i = 0; i < 8; i++)
+          openSocket(port).then<WebSocket?>((s) => s).catchError((_) => null),
+      ]);
+
+      expect(results.whereType<WebSocket>(), hasLength(2));
+    });
+
+    test('換連線接回來時，舊連線的名額馬上還回去', () async {
+      server = WebSocketSignalServer(preferredPort: 0, maxPerAddress: 2);
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+
+      // 連續換三次連線，每次舊的都還沒真的關掉；名額沒有馬上還的話第三次就進不來。
+      final first = await connect(port);
+      first.socket.add(const JoinMessage().encode());
+      await settle();
+      final viewerId = incoming.single.viewerId;
+      for (var i = 0; i < 3; i++) {
+        final fresh = await connect(port);
+        fresh.socket.add(const AnswerMessage(sdp: 'v=0').encode());
+        await settle();
+        server.adopt(viewerId: viewerId, from: incoming.last.viewerId);
+      }
+    });
+
     test('連上之後一直不說話的會被關掉，並通報它走了', () async {
       server = WebSocketSignalServer(
         preferredPort: 0,
@@ -348,6 +399,105 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 400));
       expect(gone, isEmpty);
+    });
+
+    /// 不經過 dart:io 的 WebSocket，自己升級、自己送資料框，
+    /// 才做得出正常的用戶端不會送的東西。回傳連線和伺服器回覆的內容。
+    Future<(SecureSocket, Future<void> closed)> rawUpgrade(int port) async {
+      final socket = await SecureSocket.connect(
+        '127.0.0.1',
+        port,
+        onBadCertificate: (_) => true,
+      );
+      // 被伺服器斷線之後還在寫的話會出錯，那正是其中一個測試要的結果。
+      unawaited(socket.done.catchError((Object _) {}));
+      final upgraded = Completer<void>();
+      final closed = Completer<void>();
+      final head = StringBuffer();
+      socket.listen(
+        (bytes) {
+          if (upgraded.isCompleted) return;
+          head.write(latin1.decode(bytes));
+          if (head.toString().contains('\r\n\r\n')) upgraded.complete();
+        },
+        onDone: () {
+          if (!closed.isCompleted) closed.complete();
+        },
+        onError: (_) {
+          if (!closed.isCompleted) closed.complete();
+        },
+      );
+      socket.write(
+        'GET / HTTP/1.1\r\n'
+        'Host: 127.0.0.1:$port\r\n'
+        'Upgrade: websocket\r\n'
+        'Connection: Upgrade\r\n'
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+        'Sec-WebSocket-Version: 13\r\n\r\n',
+      );
+      await upgraded.future.timeout(const Duration(seconds: 2));
+      expect(head.toString(), startsWith('HTTP/1.1 101'));
+      expect(head.toString(), contains('s3pPLMBiTxaQ9kYGzzhZRbK+xOo='));
+      return (socket, closed.future);
+    }
+
+    /// 一個文字資料框（[first] 是不是這則訊息的第一個、[last] 是不是最後一個）。
+    List<int> rawFrame(String text, {bool first = true, bool last = true}) {
+      final payload = utf8.encode(text);
+      final length = payload.length;
+      return [
+        (last ? 0x80 : 0) | (first ? 1 : 0),
+        if (length < 126) 0x80 | length,
+        if (length >= 126 && length < 65536) ...[
+          0x80 | 126,
+          length >> 8,
+          length & 0xFF,
+        ],
+        if (length >= 65536) ...[
+          0x80 | 127,
+          for (var shift = 56; shift >= 0; shift -= 8) length >> shift & 0xFF,
+        ],
+        // 遮罩全是 0，內容就不用另外處理。
+        0, 0, 0, 0,
+        ...payload,
+      ];
+    }
+
+    test('把一則訊息拆成很多個小資料框、永遠不送完的會被斷線', () async {
+      final port = await server.start(boardName: '教室白板');
+      final gone = <String>[];
+      server.disconnections.listen(gone.add);
+      final (socket, closed) = await rawUpgrade(port);
+
+      // 每個資料框都遠小於上限，加起來才超過。
+      final piece = 'x' * (100 * 1024);
+      socket.add(rawFrame(piece, last: false));
+      var sent = 100 * 1024;
+      while (sent <= WebSocketSignalServer.maxFrameBytes) {
+        socket.add(rawFrame(piece, first: false, last: false));
+        sent += 100 * 1024;
+      }
+
+      await closed.timeout(const Duration(seconds: 2));
+      await settle();
+      expect(gone, hasLength(1));
+      socket.destroy();
+    });
+
+    test('拆成幾個資料框送、加起來沒超過的訊息照常收到', () async {
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final (socket, _) = await rawUpgrade(port);
+
+      final text = const AnswerMessage(sdp: 'v=0').encode();
+      final half = text.length ~/ 2;
+      socket.add(rawFrame(text.substring(0, half), last: false));
+      socket.add(rawFrame(text.substring(half), first: false));
+      await settle();
+
+      expect((incoming.single.message as AnswerMessage).sdp, 'v=0');
+      socket.destroy();
     });
 
     test('送來超大訊息或二進位資料的會被關掉', () async {

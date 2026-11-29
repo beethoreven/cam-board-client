@@ -39,7 +39,7 @@ cam-board/                 ← meta-repo，本身不部署
 
 ### 連線入口開在區域網路上，進門前先擋
 
-入口誰都連得到，所以先拒絕幾種不該出現的連線：網頁發出的、不是從區域網路來的、超過連線數上限的；連上之後一直不說話、或送來過大資料的也會被關掉。這些是擋掉不照規矩的連線，不是驗證身分。需要時可以打開「需要配對碼」，對方要輸入畫面上的數字才給看。
+入口誰都連得到，所以先拒絕幾種不該出現的連線：網頁發出的、不是從區域網路來的、超過連線數上限的、同一個位址開太多條的；連上之後一直不說話、或送來過大資料的（包含把一則訊息拆成很多小塊送的）也會被關掉。這些是擋掉不照規矩的連線，不是驗證身分。需要時可以打開「需要配對碼」，對方要輸入畫面上的數字才給看。
 
 ### 連線有加密，但不驗證對方是誰
 
@@ -57,6 +57,7 @@ cam-board/                 ← meta-repo，本身不部署
 | `lib/board_controller.dart` | 看板端的流程 |
 | `lib/screens/board_home.dart` | 畫面 |
 | `lib/services/signal_server.dart` | 讓鄉民端連進來的入口 |
+| `lib/services/guarded_socket.dart` | 升級成 WebSocket，並限制每一則訊息的大小 |
 | `lib/services/tls_identity.dart` | 產生加密連線用的臨時金鑰與憑證 |
 | `lib/services/board_advertiser.dart` | 在區域網路上廣播 |
 | `lib/services/background_keeper.dart`、`android/.../BoardService.kt` | 註冊期間的前景服務，讓 App 在背景也能繼續 |
@@ -173,7 +174,7 @@ Handling a join opens the camera and sets up a connection, with several waits in
 
 ### The entry point is on the local network, so it screens connections first
 
-Anyone can reach the entry point, so a few kinds of connection are refused up front: ones made by web pages, ones not from the local network, and ones beyond the connection limit; connections that stay silent or send oversized data are closed too. This screens out misbehaving connections; it is not identity verification. When needed, "需要配對碼" (require a pairing code) can be switched on so that a viewer must enter the digits shown on screen.
+Anyone can reach the entry point, so a few kinds of connection are refused up front: ones made by web pages, ones not from the local network, ones beyond the connection limit, and too many from one address; connections that stay silent or send oversized data (including one message split into many small pieces) are closed too. This screens out misbehaving connections; it is not identity verification. When needed, "需要配對碼" (require a pairing code) can be switched on so that a viewer must enter the digits shown on screen.
 
 ### The connection is encrypted, but the peer is not verified
 
@@ -191,6 +192,7 @@ Zoom, focus and frame capture go through hand-written Android code (`android/...
 | `lib/board_controller.dart` | The board side's flow |
 | `lib/screens/board_home.dart` | The screen |
 | `lib/services/signal_server.dart` | The entry point viewers connect to |
+| `lib/services/guarded_socket.dart` | Upgrades to WebSocket and caps the size of each message |
 | `lib/services/tls_identity.dart` | Generates the temporary key and certificate for the encrypted connection |
 | `lib/services/board_advertiser.dart` | Advertising on the local network |
 | `lib/services/background_keeper.dart`, `android/.../BoardService.kt` | The foreground service that runs while registered, so the app keeps working in the background |

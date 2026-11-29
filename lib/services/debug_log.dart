@@ -15,8 +15,17 @@ const _maxLogBytes = 20 * 1024 * 1024;
 /// 寫成檔案是因為印出來的紀錄留不久：手機的 logcat 幾分鐘就被洗掉，
 /// 電腦上的只在執行它的終端機裡。
 String? startDebugLogFile(String fileName) {
+  for (final folder in logFolders(Directory.systemTemp.path)) {
+    final path = _startIn(folder, fileName);
+    if (path != null) return path;
+  }
+  return null;
+}
+
+String? _startIn(String folder, String fileName) {
   try {
-    final file = File('${_logFolder()}/$fileName');
+    if (!Directory(folder).existsSync()) return null;
+    final file = File('$folder/$fileName');
     if (file.existsSync() && file.lengthSync() > _maxLogBytes) {
       file.renameSync('${file.path}.old');
     }
@@ -37,12 +46,26 @@ String? startDebugLogFile(String fileName) {
   }
 }
 
-/// 紀錄檔放哪裡。優先放 App 自己的 files 資料夾：暫存資料夾（code_cache）每次
-/// 重裝 App 都會被系統清掉，查問題時常常要重裝，紀錄就沒了。找不到才退回暫存資料夾。
-String _logFolder() {
-  final temp = Directory.systemTemp;
-  final files = Directory('${temp.parent.path}/files');
-  return files.existsSync() ? files.path : temp.path;
+/// 紀錄檔可以放的資料夾，照優先順序；第一個開得了檔案的就用它。
+/// [temp] 是 App 的暫存資料夾（`/data/user/<使用者>/<套件名稱>/code_cache`）。
+///
+/// 1. 外部儲存空間裡 App 自己的資料夾（`/storage/emulated/<使用者>/Android/data/
+///    <套件名稱>/files`）。接著 adb 就讀得到，正式版也一樣；其他 App 讀不到。
+///    放 App 內部的話只有開發版能用 `run-as` 讀，正式版的紀錄就拿不出來。
+///    這個資料夾要系統建立，由 `MainActivity` 在啟動時要一次。
+/// 2. App 內部的 files 資料夾。重裝 App 不會清掉。
+/// 3. 暫存資料夾。每次重裝都會被清掉，前兩個都不能用才退到這裡。
+List<String> logFolders(String temp) {
+  final app = Directory(temp).parent.path;
+  final parts = app.split('/');
+  return [
+    // 路徑長得不像預期（例如在電腦上跑測試）就沒有第一個。
+    if (parts.length >= 2 && app.startsWith('/data/user/'))
+      '/storage/emulated/${parts[parts.length - 2]}'
+          '/Android/data/${parts.last}/files',
+    '$app/files',
+    temp,
+  ];
 }
 
 /// 每秒把一條視訊連線的統計記下來，連線狀態一變也記。

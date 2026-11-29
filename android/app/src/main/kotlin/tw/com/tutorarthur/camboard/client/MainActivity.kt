@@ -14,6 +14,12 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // 紀錄檔放在外部儲存空間裡 App 自己的資料夾（見 debug_log.dart）。
+        // 這個資料夾要向系統要一次才會建立；Dart 那邊在它存在時才用它。
+        try {
+            getExternalFilesDir(null)
+        } catch (_: Throwable) {
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CameraControl.CHANNEL)
             .setMethodCallHandler(CameraControl(this))
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BACKGROUND_CHANNEL)
