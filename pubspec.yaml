@@ -17,6 +17,8 @@ dependencies:
   flutter_webrtc: ^1.6.3
   wakelock_plus: ^1.8.2
   basic_utils: ^5.8.2
+  # 自己回覆 WebSocket 的升級要求時要算 SHA-1（見 guarded_socket.dart）。
+  crypto: ^3.0.8
 
 dev_dependencies:
   flutter_test:
