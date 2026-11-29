@@ -90,6 +90,7 @@ class ConnectionLog {
       final reports = await _connection.getStats().timeout(
         const Duration(seconds: 3),
       );
+      _notePath(reports);
       for (final report in reports) {
         if (!_types.contains(report.type)) continue;
         // 沒被選用的網路路徑不記，數量多又都是零。
@@ -104,6 +105,53 @@ class ConnectionLog {
     } finally {
       _sampling = false;
     }
+  }
+
+  /// 上一次記下的「現在走哪一條路徑」，變了才再記一次。
+  String? _path;
+
+  /// 記下視訊現在實際走哪一條路徑（UDP 還是 TCP、兩端各是哪個位址）。
+  ///
+  /// 每秒的 `candidate-pair` 統計裡只有代號，看不出是 UDP 還是 TCP；這裡把代號
+  /// 對回兩端的路徑。路徑換了、或同時有不只一條被選用（WebRTC 正在兩條之間切）
+  /// 都會留一筆。
+  void _notePath(List<StatsReport> reports) {
+    final byId = {for (final report in reports) report.id: report};
+    String? selectedId;
+    var nominated = 0;
+    for (final report in reports) {
+      if (report.type == 'transport') {
+        final id = report.values['selectedCandidatePairId'];
+        if (id is String && id.isNotEmpty) selectedId = id;
+      }
+      if (report.type == 'candidate-pair' &&
+          report.values['nominated'] == true) {
+        nominated++;
+      }
+    }
+    final pair = byId[selectedId];
+    final String path;
+    if (pair == null) {
+      path = '還沒有選定的路徑';
+    } else {
+      String side(String key) {
+        final values = byId[pair.values[key]]?.values;
+        if (values == null) return '？';
+        return [
+          values['protocol'],
+          values['candidateType'],
+          if ('${values['tcpType'] ?? ''}'.isNotEmpty) values['tcpType'],
+          '${values['address'] ?? values['ip']}:${values['port']}',
+        ].join(' ');
+      }
+
+      path =
+          '自己 ${side('localCandidateId')} ↔ 對方 ${side('remoteCandidateId')}'
+          '${nominated > 1 ? '（同時有 $nominated 條被選用）' : ''}';
+    }
+    if (path == _path) return;
+    _path = path;
+    debugPrint('路徑 $_label：現在走 $path');
   }
 
   static String _format(Map<dynamic, dynamic> values) {
