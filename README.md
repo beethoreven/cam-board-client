@@ -59,13 +59,14 @@ cam-board/                 ← meta-repo，本身不部署
 | `lib/services/signal_server.dart` | 讓鄉民端連進來的入口 |
 | `lib/services/tls_identity.dart` | 產生加密連線用的臨時金鑰與憑證 |
 | `lib/services/board_advertiser.dart` | 在區域網路上廣播 |
+| `lib/services/background_keeper.dart`、`android/.../BoardService.kt` | 註冊期間的前景服務，讓 App 在背景也能繼續 |
 | `lib/services/camera_source.dart`、`viewer_link.dart` | 鏡頭、對每個鄉民端的視訊連線 |
 | `android/.../CameraControl.kt` | 縮放、對焦、擷取畫面 |
 | `test/` | 單元測試與畫面測試，`fakes.dart` 是假的服務 |
 
 ### 已知限制
 
-- App 要留在前景；退到背景後可能從看板清單消失、畫面也會停。
+- 註冊期間通知列上會一直有一則通知，這是讓 App 退到背景、螢幕關掉後還能繼續給看的代價。把 App 從最近使用滑掉就等於結束，看板會從清單上消失。
 - 同一個區域網路上的人都連得進來，除非打開「需要配對碼」。
 - 只有 Android 版。
 
@@ -192,13 +193,14 @@ Zoom, focus and frame capture go through hand-written Android code (`android/...
 | `lib/services/signal_server.dart` | The entry point viewers connect to |
 | `lib/services/tls_identity.dart` | Generates the temporary key and certificate for the encrypted connection |
 | `lib/services/board_advertiser.dart` | Advertising on the local network |
+| `lib/services/background_keeper.dart`, `android/.../BoardService.kt` | The foreground service that runs while registered, so the app keeps working in the background |
 | `lib/services/camera_source.dart`, `viewer_link.dart` | The camera; the video link to each viewer |
 | `android/.../CameraControl.kt` | Zoom, focus, frame capture |
 | `test/` | Unit and widget tests; `fakes.dart` holds the fake services |
 
 ### Known Limitations
 
-- The app must stay in the foreground; in the background it may vanish from the board list and the picture stops.
+- While registered, a notification stays in the status bar; that is the price of keeping the picture going after the app is sent to the background or the screen is turned off. Swiping the app away from recents ends it, and the board disappears from the list.
 - Anyone on the same local network can connect unless "需要配對碼" is switched on.
 - Android only.
 

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'board_controller.dart';
 import 'screens/board_home.dart';
+import 'services/background_keeper.dart';
 import 'services/board_advertiser.dart';
 import 'services/camera_source.dart';
 import 'services/debug_log.dart';
@@ -25,6 +26,7 @@ void main() {
         camera: camera,
         createLink: () => WebRtcViewerLink.create(camera),
         screenAwake: WakelockScreenAwake(),
+        background: AndroidBackgroundKeeper(),
       ),
     ),
   );

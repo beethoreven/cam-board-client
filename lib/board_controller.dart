@@ -7,6 +7,7 @@ import 'services/board_advertiser.dart';
 import 'services/camera_source.dart';
 import 'services/lan_address_finder.dart';
 import 'services/name_store.dart';
+import 'services/background_keeper.dart';
 import 'services/screen_awake.dart';
 import 'services/signal_server.dart';
 import 'services/viewer_link.dart';
@@ -21,6 +22,7 @@ class BoardController extends ChangeNotifier {
     required this._camera,
     required this._createLink,
     required this._screenAwake,
+    required this._background,
     this._answerTimeout = answerTimeout,
     this._cameraOpenTimeout = const Duration(seconds: 10),
     this._resumeGrace = resumeGrace,
@@ -55,6 +57,7 @@ class BoardController extends ChangeNotifier {
   final CameraSource _camera;
   final ViewerLinkFactory _createLink;
   final ScreenAwake _screenAwake;
+  final BackgroundKeeper _background;
   final BoardSession _session = BoardSession();
   final FocusControl _focus = FocusControl();
   final BoardRecorders _recorders = BoardRecorders();
@@ -222,6 +225,13 @@ class BoardController extends ChangeNotifier {
       _address = host == null ? null : '$host:$port';
       await _nameStore.save(_session.name!);
       await _screenAwake.enable();
+      // 退到背景、螢幕關掉之後還要能給鄉民端看。開不起來不算註冊失敗：
+      // 留在前景時照樣能用。
+      try {
+        await _background.start();
+      } catch (e) {
+        debugPrint('背景執行開不起來，退到背景後畫面可能會停：$e');
+      }
       _addressTimer?.cancel();
       if (_addressRefreshEvery > Duration.zero) {
         _addressTimer = Timer.periodic(
@@ -280,27 +290,32 @@ class BoardController extends ChangeNotifier {
   /// 畫面停住會自己要求重建（[VideoRestartMessage]），那時就會用到新的。
   Future<void> ensureCameraAlive() => _serial(() async {
     if (state == BoardState.unregistered || _links.isEmpty) return;
-    if (_camera.isOpen) {
-      try {
-        await _camera.captureFrame();
-        debugPrint('回到前景：鏡頭還有畫面');
-        return;
-      } catch (e) {
-        debugPrint('鏡頭沒有畫面了，重開：$e');
-      }
-    } else {
-      debugPrint('鏡頭沒有開著，重開');
-    }
     try {
-      await _camera.close();
-      await _openCamera();
-      await _applyFocus(_focus.afterCameraOpened());
+      await _reviveCamera('回到前景');
     } catch (e) {
       debugPrint('鏡頭重開失敗：$e');
       _notices.add('鏡頭開不了，請撤銷註冊後再註冊一次');
     }
     notifyListeners();
   });
+
+  /// 確認鏡頭還拿得到畫面，拿不到就關掉重開並把對焦套回去。開不起來會丟出例外。
+  Future<void> _reviveCamera(String when) async {
+    if (_camera.isOpen) {
+      try {
+        await _camera.captureFrame();
+        debugPrint('$when：鏡頭還有畫面');
+        return;
+      } catch (e) {
+        debugPrint('$when：鏡頭沒有畫面了，重開：$e');
+      }
+    } else {
+      debugPrint('$when：鏡頭沒有開著，重開');
+    }
+    await _camera.close();
+    await _openCamera();
+    await _applyFocus(_focus.afterCameraOpened());
+  }
 
   void _advertisingProblem(String message) {
     debugPrint('廣播出問題：$message');
@@ -650,7 +665,9 @@ class BoardController extends ChangeNotifier {
     if (old == null) return;
     debugPrint('鄉民端 $viewerId 要求重建視訊連線');
     try {
-      if (!_camera.isOpen) await _openCamera();
+      // 畫面停住也可能是鏡頭自己壞了（相機服務出錯、被系統收走）。那樣的話
+      // 只換連線沒有用，新的連線拿到的還是沒有畫面的鏡頭，所以先確認。
+      await _reviveCamera('重建視訊');
       final link = await _createLink();
       _videoTimers.remove(viewerId)?.cancel();
       // 先換上新的再關舊的：舊的關掉時會回報「斷了」，那時它已經不是現役的那一條。
@@ -836,6 +853,7 @@ class BoardController extends ChangeNotifier {
       _advertiser.stop,
       _server.stop,
       _screenAwake.disable,
+      _background.stop,
     ]) {
       try {
         await step();
@@ -872,6 +890,7 @@ class BoardController extends ChangeNotifier {
     _server.stop();
     _camera.close();
     _screenAwake.disable();
+    _background.stop().catchError((Object _) {});
     super.dispose();
   }
 }

@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 告示牌：一塊板子加兩根柱子。通知列的圖示只能是單色。 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3,4h18v11h-18zM6,15h2v6h-2zM16,15h2v6h-2z" />
+</vector>

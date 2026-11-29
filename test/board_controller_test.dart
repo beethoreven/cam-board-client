@@ -86,6 +86,29 @@ void main() {
       expect(h.controller.address, isNull);
     });
 
+    test('註冊期間開著背景執行，撤銷註冊就關掉', () async {
+      await h.controller.register('教室白板');
+      expect(h.background.running, isTrue);
+
+      await h.controller.unregister();
+      expect(h.background.running, isFalse);
+    });
+
+    test('背景執行開不起來不算註冊失敗', () async {
+      h.background.failOnStart = true;
+      await h.controller.register('教室白板');
+
+      expect(h.controller.state, BoardState.waiting);
+      expect(h.controller.error, isNull);
+    });
+
+    test('註冊失敗時背景執行不會留著', () async {
+      h.advertiser.failOnStart = true;
+      await h.controller.register('教室白板');
+
+      expect(h.background.running, isFalse);
+    });
+
     test('撤銷註冊：停止廣播、關掉伺服器、關掉螢幕恆亮', () async {
       await h.controller.register('教室白板');
       await h.controller.unregister();
@@ -1213,6 +1236,35 @@ void main() {
       await pumpEventQueue();
 
       expect(h.server.dismissed, {'new-socket': ByeReason.boardStopped});
+    });
+
+    test('重建視訊時鏡頭已經沒有畫面：先把鏡頭重開，再換連線', () async {
+      await h.joinRecording('mac-1', name: '阿明', session: 's1');
+      h.server.sent['mac-1']!.clear();
+      final good = h.camera.frame;
+      h.camera.frame = null;
+
+      h.server.receive('mac-1', const VideoRestartMessage());
+      await pumpEventQueue();
+
+      expect(h.camera.openCount, 2);
+      expect(h.camera.isOpen, isTrue);
+      expect(h.links, hasLength(2));
+      expect(h.server.sent['mac-1']!.whereType<OfferMessage>(), hasLength(1));
+      expect(h.controller.viewerCount, 1);
+      h.camera.frame = good;
+    });
+
+    test('重建視訊時鏡頭重開不起來：結束那位鄉民端', () async {
+      await h.joinRecording('mac-1', name: '阿明', session: 's1');
+      h.camera.frame = null;
+      h.camera.failOnOpen = true;
+
+      h.server.receive('mac-1', const VideoRestartMessage());
+      await pumpEventQueue();
+
+      expect(h.server.dismissed.containsKey('mac-1'), isTrue);
+      expect(h.controller.viewerCount, 0);
     });
 
     test('重建視訊：換一條新的視訊連線，鏡頭和抄錄都不動', () async {

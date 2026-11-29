@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:cam_board_client/board_controller.dart';
+import 'package:cam_board_client/services/background_keeper.dart';
 import 'package:cam_board_client/services/board_advertiser.dart';
 import 'package:cam_board_client/services/camera_source.dart';
 import 'package:cam_board_client/services/name_store.dart';
@@ -279,12 +280,27 @@ class FakeScreenAwake implements ScreenAwake {
   Future<void> disable() async => enabled = false;
 }
 
+class FakeBackgroundKeeper implements BackgroundKeeper {
+  bool running = false;
+  bool failOnStart = false;
+
+  @override
+  Future<void> start() async {
+    if (failOnStart) throw StateError('前景服務開不起來');
+    running = true;
+  }
+
+  @override
+  Future<void> stop() async => running = false;
+}
+
 /// 一組假服務，加上用它們建好的 [BoardController]。
 class Harness {
   final advertiser = FakeAdvertiser();
   final server = FakeServer();
   final camera = FakeCamera();
   final awake = FakeScreenAwake();
+  final background = FakeBackgroundKeeper();
   FakeNameStore store = FakeNameStore();
   String? lanAddress = '192.168.43.1';
   bool failOnCreateLink = false;
@@ -325,6 +341,7 @@ class Harness {
       return link;
     },
     screenAwake: awake,
+    background: background,
   );
 
   /// 模擬一個鄉民端加入，並等看板端處理完。
