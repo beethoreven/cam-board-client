@@ -226,6 +226,28 @@ class _Showing extends StatelessWidget {
         ),
         if (controller.pairingCode case final code?)
           Text('配對碼：$code', textAlign: TextAlign.center),
+        // 每一位正在看的鄉民，旁邊可以單獨把他請出去。人多時自己捲動，不擠掉預覽。
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 120),
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              for (final viewer in controller.viewers)
+                Row(
+                  key: ValueKey('viewer-${viewer.id}'),
+                  children: [
+                    Expanded(
+                      child: Text(viewer.name, overflow: TextOverflow.ellipsis),
+                    ),
+                    TextButton(
+                      onPressed: () => controller.removeViewer(viewer.id),
+                      child: const Text('請出去'),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ),
         const SizedBox(height: 12),
         Expanded(
           child: LayoutBuilder(

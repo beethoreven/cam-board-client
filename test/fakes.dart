@@ -63,8 +63,23 @@ class FakeServer implements SignalServer {
   void receive(String viewerId, SignalMessage message) =>
       _messages.add((viewerId: viewerId, message: message));
 
+  /// 每個鄉民端是從哪個位址連進來的；沒設定的當成不知道（空字串）。
+  final Map<String, String> addresses = {};
+
+  @override
+  String addressOf(String viewerId) => addresses[viewerId] ?? '';
+
+  /// 連線已經不在的鄉民端（斷線，或被看板端結束）。
+  final Set<String> gone = {};
+
+  @override
+  bool isConnected(String viewerId) => !gone.contains(viewerId);
+
   /// 模擬某個鄉民端的連線斷了。
-  void drop(String viewerId) => _disconnections.add(viewerId);
+  void drop(String viewerId) {
+    gone.add(viewerId);
+    _disconnections.add(viewerId);
+  }
 
   @override
   Future<int> start({required String boardName}) async {

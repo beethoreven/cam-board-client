@@ -269,4 +269,207 @@ void main() {
       await tester.pumpAndSettle(const Duration(seconds: 5));
     });
   });
+
+  group('請出去', () {
+    /// 模擬一個帶著名稱的鄉民端加入，並讓畫面更新。
+    Future<void> namedViewerJoins(
+      WidgetTester tester,
+      String viewerId,
+      String name,
+    ) async {
+      h.server.receive(viewerId, JoinMessage(name: name));
+      await tester.pumpAndSettle();
+      h.server.receive(viewerId, const AnswerMessage(sdp: 'answer-sdp'));
+      await tester.pumpAndSettle();
+    }
+
+    /// 某一位那一列裡的「請出去」。
+    Finder removeButtonOf(String viewerId) => find.descendant(
+      of: find.byKey(ValueKey('viewer-$viewerId')),
+      matching: find.text('請出去'),
+    );
+
+    testWidgets('等候中沒有「請出去」', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+
+      expect(find.text('請出去'), findsNothing);
+    });
+
+    testWidgets('列出每一位正在看的鄉民的名稱', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+      await namedViewerJoins(tester, 'mac-2', '小華');
+
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('viewer-mac-1')),
+          matching: find.text('阿明'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('viewer-mac-2')),
+          matching: find.text('小華'),
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('每一位旁邊各有一個「請出去」', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+      await namedViewerJoins(tester, 'mac-2', '小華');
+
+      expect(find.text('請出去'), findsNWidgets(2));
+      expect(removeButtonOf('mac-1'), findsOneWidget);
+      expect(removeButtonOf('mac-2'), findsOneWidget);
+    });
+
+    testWidgets('照加入的先後由上往下排', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await namedViewerJoins(tester, 'mac-2', '小華');
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+
+      expect(
+        tester.getTopLeft(find.byKey(const ValueKey('viewer-mac-2'))).dy,
+        lessThan(
+          tester.getTopLeft(find.byKey(const ValueKey('viewer-mac-1'))).dy,
+        ),
+      );
+    });
+
+    testWidgets('名稱一樣的兩位，第二位後面帶著編號', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+      await namedViewerJoins(tester, 'mac-2', '阿明');
+
+      expect(find.text('阿明'), findsOneWidget);
+      expect(find.text('阿明（2）'), findsOneWidget);
+    });
+
+    testWidgets('按某一位的「請出去」：只結束那一位，原因是被請出去', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+      await namedViewerJoins(tester, 'mac-2', '小華');
+
+      await tester.tap(removeButtonOf('mac-2'));
+      await tester.pumpAndSettle();
+
+      expect(h.server.dismissed, {'mac-2': ByeReason.removed});
+    });
+
+    testWidgets('按了之後那一列消失，其他人還在，人數跟著少', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+      await namedViewerJoins(tester, 'mac-2', '小華');
+
+      await tester.tap(removeButtonOf('mac-1'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('viewer-mac-1')), findsNothing);
+      expect(find.text('阿明'), findsNothing);
+      expect(find.byKey(const ValueKey('viewer-mac-2')), findsOneWidget);
+      expect(find.text('1 個鄉民端正在看'), findsOneWidget);
+      expect(find.text('不給看了'), findsOneWidget);
+    });
+
+    testWidgets('把最後一位請出去：回到等候中，看板仍然註冊著', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+
+      await tester.tap(removeButtonOf('mac-1'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('等候中'), findsOneWidget);
+      expect(find.text('撤銷註冊'), findsOneWidget);
+      expect(find.text('請出去'), findsNothing);
+      expect(h.advertiser.isAdvertising, isTrue);
+      expect(h.camera.isOpen, isFalse);
+    });
+
+    testWidgets('自己離開的人，那一列也跟著消失', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+      await namedViewerJoins(tester, 'mac-2', '小華');
+
+      h.server.receive('mac-1', const ByeMessage(ByeReason.viewerLeft));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('viewer-mac-1')), findsNothing);
+      expect(find.text('請出去'), findsOneWidget);
+    });
+
+    testWidgets('被請出去的人從同一個位址再來：畫面上不會多出一列', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      h.server.addresses['mac-1'] = '192.168.43.20';
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+      await namedViewerJoins(tester, 'mac-2', '小華');
+      await tester.tap(removeButtonOf('mac-1'));
+      await tester.pumpAndSettle();
+
+      h.server.addresses['mac-again'] = '192.168.43.20';
+      h.server.receive('mac-again', const JoinMessage(name: '阿明'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('請出去'), findsOneWidget);
+      expect(find.text('阿明'), findsNothing);
+      expect(find.text('1 個鄉民端正在看'), findsOneWidget);
+    });
+
+    testWidgets('人很多、名稱很長時畫面排得下：「拍照」「不給看了」還按得到', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      for (var i = 1; i <= 12; i++) {
+        await namedViewerJoins(tester, 'mac-$i', '名稱很長的鄉民$i' * 4);
+      }
+
+      // 排不下時 Flutter 會回報版面溢出，測試會因此失敗。
+      expect(tester.takeException(), isNull);
+      expect(find.text('12 個鄉民端正在看'), findsOneWidget);
+      await tester.tap(find.text('不給看了'));
+      await tester.pumpAndSettle();
+      expect(find.text('等候中'), findsOneWidget);
+    });
+
+    testWidgets('人很多時，捲到下面的那一位也請得出去', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      for (var i = 1; i <= 12; i++) {
+        await namedViewerJoins(tester, 'mac-$i', '鄉民$i');
+      }
+
+      // 先記住是哪一個清單：捲下去之後第一列會被收掉，到時就沒辦法靠它找了。
+      final list = find.byWidget(
+        tester.widget(
+          find
+              .ancestor(
+                of: find.byKey(const ValueKey('viewer-mac-1')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        ),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('viewer-mac-12')),
+        40,
+        scrollable: list,
+      );
+      await tester.tap(removeButtonOf('mac-12'));
+      await tester.pumpAndSettle();
+
+      expect(h.server.dismissed, {'mac-12': ByeReason.removed});
+      expect(find.text('11 個鄉民端正在看'), findsOneWidget);
+    });
+  });
 }

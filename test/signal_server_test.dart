@@ -575,4 +575,269 @@ void main() {
       expect(incoming, isEmpty);
     });
   });
+
+  group('鄉民端是從哪個位址連進來的', () {
+    /// 這台電腦在區域網路上的位址（私有網段）；沒有接網路時是 null。
+    Future<String?> ownLanAddress() async {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+      );
+      for (final interface in interfaces) {
+        for (final address in interface.addresses) {
+          if (!address.isLoopback &&
+              isLanPeer(address.address, localAddresses: [address.address])) {
+            return address.address;
+          }
+        }
+      }
+      return null;
+    }
+
+    test('連著的鄉民端問得到位址', () async {
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final viewer = await connect(port);
+      viewer.socket.add(const JoinMessage().encode());
+      await settle();
+
+      // 這裡的測試都是從本機連的（本機迴路不會被當成區域網路以外的對方擋掉）。
+      expect(server.addressOf(incoming.single.viewerId), '127.0.0.1');
+    });
+
+    test('不認得的編號是空字串', () async {
+      await server.start(boardName: '教室白板');
+
+      expect(server.addressOf('viewer-999'), '');
+    });
+
+    test('還沒啟動時問也不出錯，是空字串', () {
+      expect(server.addressOf('viewer-1'), '');
+    });
+
+    test('鄉民端自己斷線之後是空字串', () async {
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final viewer = await connect(port);
+      viewer.socket.add(const JoinMessage().encode());
+      await settle();
+      final viewerId = incoming.single.viewerId;
+
+      await viewer.socket.close();
+      await settle();
+
+      expect(server.addressOf(viewerId), '');
+    });
+
+    test('被看板端結束之後是空字串', () async {
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final viewer = await connect(port);
+      viewer.socket.add(const JoinMessage().encode());
+      await settle();
+      final viewerId = incoming.single.viewerId;
+
+      await server.dismiss(viewerId, ByeReason.removed);
+
+      expect(server.addressOf(viewerId), '');
+    });
+
+    test('被請出去的鄉民端收到的原因是被請出去', () async {
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final viewer = await connect(port);
+      viewer.socket.add(const JoinMessage().encode());
+      await settle();
+
+      await server.dismiss(incoming.single.viewerId, ByeReason.removed);
+      await viewer.done;
+
+      expect((viewer.received.last as ByeMessage).reason, ByeReason.removed);
+    });
+
+    test('結束一位之後，其他還連著的人照樣問得到位址', () async {
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final first = await connect(port);
+      first.socket.add(const JoinMessage().encode());
+      await settle();
+      final second = await connect(port);
+      second.socket.add(const JoinMessage().encode());
+      await settle();
+
+      await server.dismiss(incoming[0].viewerId, ByeReason.removed);
+      await settle();
+
+      expect(server.addressOf(incoming[1].viewerId), '127.0.0.1');
+      expect(second.received.whereType<ByeMessage>(), isEmpty);
+    });
+
+    test('停止之後是空字串', () async {
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final viewer = await connect(port);
+      viewer.socket.add(const JoinMessage().encode());
+      await settle();
+      final viewerId = incoming.single.viewerId;
+
+      await server.stop();
+
+      expect(server.addressOf(viewerId), '');
+    });
+
+    test('換連線接回之後：原本的編號問得到位址，新連線暫時用的編號問不到', () async {
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final old = await connect(port);
+      old.socket.add(const JoinMessage(session: 's1').encode());
+      await settle();
+      final viewerId = incoming.single.viewerId;
+      final fresh = await connect(port);
+      fresh.socket.add(const ResumeMessage(session: 's1').encode());
+      await settle();
+      final freshId = incoming.last.viewerId;
+
+      server.adopt(viewerId: viewerId, from: freshId);
+
+      expect(server.addressOf(viewerId), '127.0.0.1');
+      expect(server.addressOf(freshId), '');
+    });
+
+    test('換連線接回之後，回傳的是新連線的位址', () async {
+      // 要兩個不同的位址才分得出來：舊連線從本機迴路連，新連線從這台電腦在
+      // 區域網路上的位址連。沒有接網路的電腦做不了這個測試。
+      final lan = await ownLanAddress();
+      if (lan == null) {
+        markTestSkipped('這台電腦沒有區域網路位址，分不出新舊連線的位址');
+        return;
+      }
+      // 對方要跟看板端自己在同一大段才收（見「不是區域網路的對方會被擋」），
+      // 所以明講看板端自己的位址就是這一個。
+      server = WebSocketSignalServer(
+        preferredPort: 0,
+        lanAddresses: () async => [lan],
+      );
+      final port = await server.start(boardName: '教室白板');
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final old = await connect(port);
+      old.socket.add(const JoinMessage(session: 's1').encode());
+      await settle();
+      final viewerId = incoming.single.viewerId;
+      expect(server.addressOf(viewerId), '127.0.0.1');
+
+      final fresh = await WebSocket.connect(
+        'wss://$lan:$port',
+        customClient: anyCertificate(),
+      );
+      fresh.listen((_) {});
+      fresh.add(const ResumeMessage(session: 's1').encode());
+      await settle();
+      server.adopt(viewerId: viewerId, from: incoming.last.viewerId);
+
+      expect(server.addressOf(viewerId), lan);
+      await fresh.close();
+    });
+  });
+
+  group('這個鄉民端的連線還在不在', () {
+    /// 連上並送出加入，回傳看板端給它的編號和它的連線。
+    Future<(String, WebSocket)> joined(
+      int port,
+      List<ViewerMessage> incoming,
+    ) async {
+      final viewer = await connect(port);
+      viewer.socket.add(const JoinMessage(session: 's1').encode());
+      await settle();
+      return (incoming.last.viewerId, viewer.socket);
+    }
+
+    late int port;
+    late List<ViewerMessage> incoming;
+
+    setUp(() async {
+      port = await server.start(boardName: '教室白板');
+      incoming = [];
+      server.messages.listen(incoming.add);
+    });
+
+    test('連著的時候是', () async {
+      final (viewerId, _) = await joined(port, incoming);
+
+      expect(server.isConnected(viewerId), isTrue);
+    });
+
+    test('不認得的編號不是', () {
+      expect(server.isConnected('viewer-999'), isFalse);
+    });
+
+    test('自己斷線之後不是', () async {
+      final (viewerId, socket) = await joined(port, incoming);
+
+      await socket.close();
+      await settle();
+
+      expect(server.isConnected(viewerId), isFalse);
+    });
+
+    test('被看板端結束之後不是', () async {
+      final (viewerId, _) = await joined(port, incoming);
+
+      await server.dismiss(viewerId, ByeReason.removed);
+
+      expect(server.isConnected(viewerId), isFalse);
+    });
+
+    test('一位斷線，其他還連著的人仍然是', () async {
+      final (first, socket) = await joined(port, incoming);
+      final (second, _) = await joined(port, incoming);
+
+      await socket.close();
+      await settle();
+
+      expect(server.isConnected(first), isFalse);
+      expect(server.isConnected(second), isTrue);
+    });
+
+    test('停止之後不是', () async {
+      final (viewerId, _) = await joined(port, incoming);
+
+      await server.stop();
+
+      expect(server.isConnected(viewerId), isFalse);
+    });
+
+    test('換連線接回之後：原本的編號是，新連線暫時用的編號不是', () async {
+      final (viewerId, _) = await joined(port, incoming);
+      final fresh = await connect(port);
+      fresh.socket.add(const ResumeMessage(session: 's1').encode());
+      await settle();
+      final freshId = incoming.last.viewerId;
+      expect(server.isConnected(freshId), isTrue);
+
+      server.adopt(viewerId: viewerId, from: freshId);
+
+      expect(server.isConnected(viewerId), isTrue);
+      expect(server.isConnected(freshId), isFalse);
+    });
+
+    test('換連線接回之後舊連線才關掉：這位鄉民端仍然算連著', () async {
+      final (viewerId, oldSocket) = await joined(port, incoming);
+      final fresh = await connect(port);
+      fresh.socket.add(const ResumeMessage(session: 's1').encode());
+      await settle();
+      server.adopt(viewerId: viewerId, from: incoming.last.viewerId);
+
+      await oldSocket.close();
+      await settle();
+
+      expect(server.isConnected(viewerId), isTrue);
+    });
+  });
 }

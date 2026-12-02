@@ -1555,4 +1555,1183 @@ void main() {
       });
     });
   });
+
+  group('加入輪到處理時連線已經不在', () {
+    setUp(() => h.controller.register('教室白板'));
+
+    test('不開鏡頭', () async {
+      h.server.gone.add('mac-1');
+      await h.join('mac-1', session: 's1');
+
+      expect(h.camera.isOpen, isFalse);
+      expect(h.camera.openCount, 0);
+    });
+
+    test('不建視訊連線、不送連線資訊，看板仍在等候', () async {
+      h.server.gone.add('mac-1');
+      await h.join('mac-1', session: 's1');
+
+      expect(h.links, isEmpty);
+      expect(h.server.sent['mac-1'], isNull);
+      expect(h.controller.viewerCount, 0);
+      expect(h.controller.state, BoardState.waiting);
+    });
+
+    test('不去結束那條已經不在的連線', () async {
+      h.server.gone.add('mac-1');
+      await h.join('mac-1', session: 's1');
+
+      expect(h.server.dismissed, isEmpty);
+    });
+
+    test('它帶的代號沒有被記下來：之後拿來接回，照舊說不給看了', () async {
+      h.server.gone.add('mac-1');
+      await h.join('mac-1', session: 's1');
+
+      h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+      await pumpEventQueue();
+
+      expect(h.server.adopted, isEmpty);
+      expect(h.server.dismissed, {'new-socket': ByeReason.boardStopped});
+      expect(h.camera.isOpen, isFalse);
+    });
+
+    test('先斷線、加入才輪到：一樣不處理', () async {
+      h.server.drop('mac-1');
+      await pumpEventQueue();
+      await h.join('mac-1');
+
+      expect(h.camera.openCount, 0);
+      expect(h.controller.viewerCount, 0);
+    });
+
+    test('有別人在看時：別人不受影響，鏡頭不關', () async {
+      await h.join('mac-1');
+      h.server.gone.add('mac-2');
+      await h.join('mac-2');
+
+      expect(h.controller.viewers.map((viewer) => viewer.id), ['mac-1']);
+      expect(h.links.single.closed, isFalse);
+      expect(h.camera.isOpen, isTrue);
+      expect(h.camera.openCount, 1);
+    });
+
+    test('別人的連線不在，不影響連線還在的人加入', () async {
+      h.server.gone.add('mac-other');
+      await h.join('mac-1');
+
+      expect(h.controller.viewerCount, 1);
+      expect(h.camera.isOpen, isTrue);
+      expect(h.server.sent['mac-1']!.single, isA<OfferMessage>());
+    });
+
+    test('版本不同而且連線已經不在：不出錯，不開鏡頭、不算一位', () async {
+      h.server.gone.add('mac-old');
+      await h.join('mac-old', protocol: 999);
+
+      expect(h.camera.openCount, 0);
+      expect(h.controller.viewerCount, 0);
+      expect(h.links, isEmpty);
+      expect(h.controller.state, BoardState.waiting);
+    });
+
+    test('版本不同而且連線已經不在：之後連線還在的人照常加入', () async {
+      h.server.gone.add('mac-old');
+      await h.join('mac-old', protocol: 999);
+
+      await h.join('mac-1');
+
+      expect(h.controller.viewerCount, 1);
+    });
+
+    test('開著配對碼時帶錯的配對碼：不算一次錯誤，別人帶對了照常加入', () async {
+      h.controller.setPairing(true);
+      for (var i = 0; i < 15; i++) {
+        h.server.gone.add('ghost-$i');
+        h.server.receive('ghost-$i', const JoinMessage(code: '000000'));
+        await pumpEventQueue();
+      }
+
+      h.server.receive('mac-1', const JoinMessage(code: '123456'));
+      await pumpEventQueue();
+
+      expect(h.server.dismissed, isEmpty);
+      expect(h.controller.viewerCount, 1);
+    });
+  });
+
+  group('列出正在看的鄉民端', () {
+    setUp(() => h.controller.register('教室白板'));
+
+    test('沒有人在看時是空的', () async {
+      expect(h.controller.viewers, isEmpty);
+    });
+
+    test('照加入的先後列出編號和名稱', () async {
+      await h.join('mac-2', name: '小華');
+      await h.join('mac-1', name: '阿明');
+
+      expect(h.controller.viewers, [
+        (id: 'mac-2', name: '小華'),
+        (id: 'mac-1', name: '阿明'),
+      ]);
+    });
+
+    test('名稱跟別人一樣的，後面帶著編號', () async {
+      await h.join('mac-1', name: '阿明');
+      await h.join('mac-2', name: '阿明');
+
+      expect(h.controller.viewers.map((viewer) => viewer.name), [
+        '阿明',
+        '阿明（2）',
+      ]);
+    });
+
+    test('自己離開的人不在清單裡', () async {
+      await h.join('mac-1', name: '阿明');
+      await h.join('mac-2', name: '小華');
+      h.server.receive('mac-1', const ByeMessage(ByeReason.viewerLeft));
+      await pumpEventQueue();
+
+      expect(h.controller.viewers, [(id: 'mac-2', name: '小華')]);
+    });
+
+    test('被拒絕的加入（版本不同）不在清單裡', () async {
+      await h.join('mac-old', name: '舊版', protocol: 999);
+
+      expect(h.controller.viewers, isEmpty);
+    });
+
+    test('「不給看了」之後清單是空的', () async {
+      await h.join('mac-1', name: '阿明');
+      await h.controller.stopShowing();
+
+      expect(h.controller.viewers, isEmpty);
+    });
+  });
+
+  group('請出去', () {
+    const addressA = '192.168.43.20';
+    const addressB = '192.168.43.21';
+
+    /// 模擬一個鄉民端從 [address] 連進來並加入。
+    Future<void> joinFrom(
+      String viewerId,
+      String address, {
+      String name = '',
+      String session = '',
+    }) async {
+      h.server.addresses[viewerId] = address;
+      await h.join(viewerId, name: name, session: session);
+    }
+
+    setUp(() => h.controller.register('教室白板'));
+
+    /// 跟時間有關的測試要在假的時間裡從頭註冊：在外面註冊好的，排隊中的工作
+    /// 不歸假的時間管，怎麼等都不會做。
+    void registerFresh(FakeAsync async) {
+      h = Harness();
+      h.controller.register('教室白板');
+      async.flushMicrotasks();
+    }
+
+    test('只通知被請出去的那一位，原因是被請出去', () async {
+      await joinFrom('mac-1', addressA, name: '阿明');
+      await joinFrom('mac-2', addressB, name: '小華');
+
+      await h.controller.removeViewer('mac-1');
+
+      expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+    });
+
+    test('被請出去的那位：視訊連線關掉、不再算在人數和清單裡', () async {
+      await joinFrom('mac-1', addressA, name: '阿明');
+      await joinFrom('mac-2', addressB, name: '小華');
+
+      await h.controller.removeViewer('mac-1');
+
+      expect(h.links[0].closed, isTrue);
+      expect(h.controller.viewerCount, 1);
+      expect(h.controller.viewers, [(id: 'mac-2', name: '小華')]);
+    });
+
+    test('其他人的視訊連線沒有被關', () async {
+      await joinFrom('mac-1', addressA);
+      await joinFrom('mac-2', addressB);
+      await joinFrom('mac-3', '192.168.43.22');
+
+      await h.controller.removeViewer('mac-2');
+
+      expect(h.links[0].closed, isFalse);
+      expect(h.links[2].closed, isFalse);
+    });
+
+    test('還有人在看：鏡頭不關，仍然是顯示中', () async {
+      await joinFrom('mac-1', addressA);
+      await joinFrom('mac-2', addressB);
+
+      await h.controller.removeViewer('mac-1');
+
+      expect(h.camera.isOpen, isTrue);
+      expect(h.camera.openCount, 1, reason: '鏡頭不該被關掉再開');
+      expect(h.controller.state, BoardState.showing);
+    });
+
+    test('請出去的是最後一位：鏡頭關掉、回到等候中，看板仍在清單上', () async {
+      await joinFrom('mac-1', addressA);
+
+      await h.controller.removeViewer('mac-1');
+
+      expect(h.camera.isOpen, isFalse);
+      expect(h.controller.state, BoardState.waiting);
+      expect(h.advertiser.isAdvertising, isTrue);
+      expect(h.server.running, isTrue);
+    });
+
+    test('畫面會收到通知', () async {
+      await joinFrom('mac-1', addressA);
+      await joinFrom('mac-2', addressB);
+      var notified = 0;
+      h.controller.addListener(() => notified++);
+
+      await h.controller.removeViewer('mac-1');
+
+      expect(notified, greaterThan(0));
+    });
+
+    test('留下來的人之後收到的回覆和網路路徑照常交給它的連線', () async {
+      await joinFrom('mac-1', addressA);
+      await joinFrom('mac-2', addressB);
+      await h.controller.removeViewer('mac-1');
+
+      const candidate = CandidateMessage(candidate: 'c1');
+      h.server.receive('mac-2', const AnswerMessage(sdp: 'answer-2'));
+      h.server.receive('mac-2', candidate);
+      await pumpEventQueue();
+
+      expect(h.links[1].answer, 'answer-2');
+      expect(h.links[1].candidates, [candidate]);
+    });
+
+    group('抄錄', () {
+      late List<String> notices;
+
+      setUp(() {
+        notices = [];
+        h.controller.notices.listen(notices.add);
+      });
+
+      Future<void> recordingFrom(
+        String viewerId,
+        String address, {
+        required String name,
+        String session = '',
+      }) async {
+        h.server.addresses[viewerId] = address;
+        await h.joinRecording(viewerId, name: name, session: session);
+      }
+
+      test('被請出去的那位正在抄錄：之後拍照不會再送給它', () async {
+        await recordingFrom('mac-1', addressA, name: '阿明');
+        await recordingFrom('mac-2', addressB, name: '小華');
+        await h.controller.removeViewer('mac-1');
+
+        await h.controller.takeShot();
+
+        expect(h.server.sent['mac-1']!.whereType<ShotMessage>(), isEmpty);
+        expect(h.server.sentBytes['mac-1'], isNull);
+      });
+
+      test('其他人的抄錄狀態還在：拍照照樣送給他們', () async {
+        await recordingFrom('mac-1', addressA, name: '阿明');
+        await recordingFrom('mac-2', addressB, name: '小華');
+        await h.controller.removeViewer('mac-1');
+
+        await h.controller.takeShot();
+
+        expect(h.server.sent['mac-2']!.whereType<ShotMessage>(), hasLength(1));
+        expect(h.server.sentBytes['mac-2'], hasLength(1));
+      });
+
+      test('唯一在抄錄的人被請出去：拍照什麼都不做', () async {
+        await recordingFrom('mac-1', addressA, name: '阿明');
+        await joinFrom('mac-2', addressB, name: '小華');
+        await h.controller.removeViewer('mac-1');
+
+        await h.controller.takeShot();
+
+        expect(h.camera.captureCount, 0);
+        expect(h.server.sentBytes, isEmpty);
+      });
+
+      test('沒在抄錄的其他人不會因此變成在抄錄', () async {
+        await recordingFrom('mac-1', addressA, name: '阿明');
+        await joinFrom('mac-2', addressB, name: '小華');
+        await h.controller.removeViewer('mac-1');
+
+        await h.controller.takeShot();
+
+        expect(h.server.sent['mac-2'], isNot(contains(isA<ShotMessage>())));
+      });
+
+      test('其他人還沒回報的照片沒被動到：之後回報收到，照樣跳出提示', () async {
+        await recordingFrom('mac-1', addressA, name: '阿明');
+        await recordingFrom('mac-2', addressB, name: '小華');
+        await h.controller.takeShot();
+        await h.controller.removeViewer('mac-1');
+
+        h.server.receive('mac-2', const ShotReceivedMessage(id: 1));
+        await pumpEventQueue();
+
+        expect(notices, ['小華抄錄了這個內容']);
+      });
+
+      test('其他人還沒回報的照片沒被動到：換連線接回時照樣補送', () async {
+        await recordingFrom('mac-1', addressA, name: '阿明', session: 's1');
+        await recordingFrom('mac-2', addressB, name: '小華', session: 's2');
+        await h.controller.takeShot();
+        await h.controller.removeViewer('mac-1');
+        h.server.sent['mac-2']!.clear();
+        h.server.sentBytes['mac-2']!.clear();
+
+        h.server.addresses['new-socket'] = addressB;
+        h.server.receive('new-socket', const ResumeMessage(session: 's2'));
+        await pumpEventQueue();
+
+        expect(
+          h.server.sent['mac-2']!.whereType<ShotMessage>().map((s) => s.id),
+          [1],
+        );
+        expect(h.server.sentBytes['mac-2'], hasLength(1));
+      });
+
+      test('被請出去的那位之後才回報收到：不跳提示', () async {
+        await recordingFrom('mac-1', addressA, name: '阿明');
+        await recordingFrom('mac-2', addressB, name: '小華');
+        await h.controller.takeShot();
+        await h.controller.removeViewer('mac-1');
+
+        h.server.receive('mac-1', const ShotReceivedMessage(id: 1));
+        await pumpEventQueue();
+
+        expect(notices, isEmpty);
+      });
+
+      test('被請出去之後它才送來「我要抄錄」：不算，拍照不送給它', () async {
+        await joinFrom('mac-1', addressA, name: '阿明');
+        await joinFrom('mac-2', addressB, name: '小華');
+        await h.controller.removeViewer('mac-1');
+
+        h.server.receive('mac-1', const RecordStartMessage());
+        await pumpEventQueue();
+        await h.controller.takeShot();
+
+        expect(h.camera.captureCount, 0);
+        expect(h.server.sentBytes, isEmpty);
+      });
+
+      test('被請出去的那位還沒回報的照片：時間到了也不會提示「沒收到」', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          h.controller.notices.listen(notices.add);
+          h.server.addresses['mac-1'] = addressA;
+          h.server.receive(
+            'mac-1',
+            const JoinMessage(name: '阿明', session: 's1'),
+          );
+          async.flushMicrotasks();
+          h.server.receive('mac-1', const AnswerMessage(sdp: 'v=0'));
+          h.server.receive('mac-1', const RecordStartMessage());
+          async.flushMicrotasks();
+          h.controller.takeShot();
+          async.flushMicrotasks();
+
+          h.controller.removeViewer('mac-1');
+          async.elapse(const Duration(seconds: 30));
+
+          expect(notices, isEmpty);
+        });
+      });
+
+      test('其他人還沒回報的照片：時間到了照樣提示是他沒收到', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          h.controller.notices.listen(notices.add);
+          for (final (id, name, session) in [
+            ('mac-1', '阿明', 's1'),
+            ('mac-2', '小華', 's2'),
+          ]) {
+            h.server.receive(id, JoinMessage(name: name, session: session));
+            async.flushMicrotasks();
+            h.server.receive(id, const AnswerMessage(sdp: 'v=0'));
+            h.server.receive(id, const RecordStartMessage());
+            async.flushMicrotasks();
+          }
+          h.controller.takeShot();
+          async.flushMicrotasks();
+
+          h.controller.removeViewer('mac-1');
+          async.elapse(const Duration(seconds: 11));
+
+          expect(notices, ['小華沒收到這張，請再拍一次']);
+        });
+      });
+    });
+
+    group('同一個位址再來加入', () {
+      test('被拒絕，原因是被請出去', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+
+        await joinFrom('mac-again', addressA);
+
+        expect(h.server.dismissed['mac-again'], ByeReason.removed);
+        expect(h.controller.viewerCount, 0);
+        expect(h.controller.viewers, isEmpty);
+      });
+
+      test('被擋的加入沒有開鏡頭', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+        expect(h.camera.isOpen, isFalse);
+
+        await joinFrom('mac-again', addressA);
+
+        expect(h.camera.isOpen, isFalse);
+        expect(h.camera.openCount, 1, reason: '只有原本那一次加入開過鏡頭');
+      });
+
+      test('被擋的加入沒有建視訊連線，也沒收到連線資訊', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+
+        await joinFrom('mac-again', addressA);
+
+        expect(h.links, hasLength(1));
+        expect(h.server.sent['mac-again'], isNull);
+      });
+
+      test('看板仍然在等候，沒有變成顯示中', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+
+        await joinFrom('mac-again', addressA);
+
+        expect(h.controller.state, BoardState.waiting);
+      });
+
+      test('試再多次都一樣被拒絕', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+
+        for (var i = 0; i < 3; i++) {
+          await joinFrom('again-$i', addressA);
+          expect(h.server.dismissed['again-$i'], ByeReason.removed);
+        }
+        expect(h.controller.viewerCount, 0);
+      });
+
+      test('別的位址照常加入', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+
+        await joinFrom('mac-2', addressB);
+
+        expect(h.server.dismissed.containsKey('mac-2'), isFalse);
+        expect(h.controller.viewerCount, 1);
+        expect(h.camera.isOpen, isTrue);
+      });
+
+      test('有別人在看時被擋的加入：不影響正在看的人', () async {
+        await joinFrom('mac-1', addressA);
+        await joinFrom('mac-2', addressB);
+        await h.controller.removeViewer('mac-1');
+
+        await joinFrom('mac-again', addressA);
+
+        expect(h.controller.viewers.map((viewer) => viewer.id), ['mac-2']);
+        expect(h.links[1].closed, isFalse);
+        expect(h.server.dismissed.containsKey('mac-2'), isFalse);
+        expect(h.camera.isOpen, isTrue);
+      });
+
+      test('同一個位址有兩位在看、請出去一位：另一位繼續看', () async {
+        await joinFrom('mac-1', addressA, name: '阿明');
+        await joinFrom('mac-2', addressA, name: '小華');
+
+        await h.controller.removeViewer('mac-1');
+
+        expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+        expect(h.controller.viewers, [(id: 'mac-2', name: '小華')]);
+        expect(h.links[1].closed, isFalse);
+        expect(h.camera.isOpen, isTrue);
+      });
+
+      test('同一個位址有兩位在看、請出去一位：那個位址之後新來的加入被拒絕', () async {
+        await joinFrom('mac-1', addressA);
+        await joinFrom('mac-2', addressA);
+        await h.controller.removeViewer('mac-1');
+
+        await joinFrom('mac-3', addressA);
+
+        expect(h.server.dismissed['mac-3'], ByeReason.removed);
+        expect(h.controller.viewerCount, 1);
+      });
+
+      test('同一個位址留下來的那一位，換連線照樣接得回來', () async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        await joinFrom('mac-2', addressA, session: 's2');
+        await h.controller.removeViewer('mac-1');
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive('new-socket', const ResumeMessage(session: 's2'));
+        await pumpEventQueue();
+
+        expect(h.server.adopted.single, (
+          viewerId: 'mac-2',
+          from: 'new-socket',
+        ));
+        expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+      });
+
+      test('版本不同的照舊先回版本不同', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+
+        h.server.addresses['mac-old'] = addressA;
+        await h.join('mac-old', protocol: 999);
+
+        expect(h.server.dismissed['mac-old'], ByeReason.versionMismatch);
+      });
+
+      test('按「不給看了」之後，被請出去的位址仍然被擋', () async {
+        await joinFrom('mac-1', addressA);
+        await joinFrom('mac-2', addressB);
+        await h.controller.removeViewer('mac-1');
+        await h.controller.stopShowing();
+
+        await joinFrom('mac-again', addressA);
+
+        expect(h.server.dismissed['mac-again'], ByeReason.removed);
+        expect(h.controller.viewerCount, 0);
+        expect(h.camera.isOpen, isFalse);
+      });
+
+      test('按「不給看了」之後，沒被請出去的位址可以再加入', () async {
+        await joinFrom('mac-1', addressA);
+        await joinFrom('mac-2', addressB);
+        await h.controller.removeViewer('mac-1');
+        await h.controller.stopShowing();
+
+        await joinFrom('mac-2-again', addressB);
+
+        expect(h.controller.viewerCount, 1);
+      });
+
+      test('撤銷註冊再註冊之後不擋了', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+        await h.controller.unregister();
+        await h.controller.register('教室白板');
+        h.server.dismissed.clear();
+
+        await joinFrom('mac-again', addressA);
+
+        expect(h.server.dismissed, isEmpty);
+        expect(h.controller.viewerCount, 1);
+        expect(h.camera.isOpen, isTrue);
+      });
+    });
+
+    group('送出加入就斷線，想躲過位址檢查', () {
+      /// 請出去一位之後，從同一個位址來一條連線：它送出加入，但輪到處理時
+      /// 連線已經不在（問不到位址）。
+      Future<void> removedThenGhostJoin({bool othersWatching = false}) async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        if (othersWatching) await joinFrom('mac-2', addressB, session: 's2');
+        await h.controller.removeViewer('mac-1');
+        h.server.gone.add('ghost');
+        h.server.receive('ghost', const JoinMessage(session: '偷來的'));
+        await pumpEventQueue();
+      }
+
+      test('沒有開鏡頭', () async {
+        await removedThenGhostJoin();
+
+        expect(h.camera.isOpen, isFalse);
+        expect(h.camera.openCount, 1, reason: '只有原本那一次加入開過鏡頭');
+      });
+
+      test('沒有建視訊連線，也沒送連線資訊給它', () async {
+        await removedThenGhostJoin();
+
+        expect(h.links, hasLength(1));
+        expect(h.server.sent['ghost'], isNull);
+      });
+
+      test('不算一位鄉民端：人數不變、不在清單裡，看板仍在等候', () async {
+        await removedThenGhostJoin();
+
+        expect(h.controller.viewerCount, 0);
+        expect(h.controller.viewers, isEmpty);
+        expect(h.controller.state, BoardState.waiting);
+      });
+
+      test('不去結束一條已經不在的連線', () async {
+        await removedThenGhostJoin();
+
+        expect(h.server.dismissed.containsKey('ghost'), isFalse);
+      });
+
+      test('之後從被擋的位址開新連線、拿那個代號來接回：不接，告訴它是被請出去的', () async {
+        await removedThenGhostJoin();
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive('new-socket', const ResumeMessage(session: '偷來的'));
+        await pumpEventQueue();
+
+        expect(h.server.adopted, isEmpty);
+        expect(h.server.dismissed['new-socket'], ByeReason.removed);
+      });
+
+      test('接回被拒之後還是看不到畫面：鏡頭沒開、沒有連線資訊、人數是 0', () async {
+        await removedThenGhostJoin();
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive('new-socket', const ResumeMessage(session: '偷來的'));
+        await pumpEventQueue();
+
+        expect(h.camera.isOpen, isFalse);
+        expect(h.links, hasLength(1));
+        expect(h.server.sent['new-socket'], isNull);
+        expect(h.server.sent['ghost'], isNull);
+        expect(h.controller.viewerCount, 0);
+      });
+
+      test('有別人在看時這樣做：別人不受影響，它也接不回來', () async {
+        await removedThenGhostJoin(othersWatching: true);
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive('new-socket', const ResumeMessage(session: '偷來的'));
+        await pumpEventQueue();
+
+        expect(h.server.adopted, isEmpty);
+        expect(h.controller.viewers.map((viewer) => viewer.id), ['mac-2']);
+        expect(h.links, hasLength(2));
+        expect(h.links[1].closed, isFalse);
+        expect(h.server.dismissed.containsKey('mac-2'), isFalse);
+      });
+
+      test('前面有別人的加入還在處理、排隊時它就斷線了：輪到它時不處理，之後也接不回來', () async {
+        await joinFrom('mac-1', addressA);
+        await h.controller.removeViewer('mac-1');
+        // 別人的加入正在開鏡頭，後面的訊息都排著。
+        h.camera.openGate = Completer<void>();
+        h.server.addresses['mac-2'] = addressB;
+        h.server.receive('mac-2', const JoinMessage());
+        await pumpEventQueue();
+        h.server.addresses['ghost'] = addressA;
+        h.server.receive('ghost', const JoinMessage(session: '偷來的'));
+        // 真的伺服器在連線斷掉之後就問不到位址了。
+        h.server.addresses.remove('ghost');
+        h.server.drop('ghost');
+        h.camera.openGate!.complete();
+        await pumpEventQueue();
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive('new-socket', const ResumeMessage(session: '偷來的'));
+        await pumpEventQueue();
+
+        expect(h.server.adopted, isEmpty);
+        expect(h.server.dismissed['new-socket'], ByeReason.removed);
+        expect(h.controller.viewers.map((viewer) => viewer.id), ['mac-2']);
+        expect(h.links, hasLength(2), reason: '只有 mac-1 和 mac-2 各一條');
+        expect(h.server.sent['ghost'], isNull);
+      });
+
+      test('過了等它接回的期限也不會出事：沒有多結束誰，鏡頭還是關著', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          h.server.addresses['mac-1'] = addressA;
+          h.server.receive('mac-1', const JoinMessage());
+          async.flushMicrotasks();
+          h.controller.removeViewer('mac-1');
+          async.flushMicrotasks();
+
+          h.server.receive('ghost', const JoinMessage(session: '偷來的'));
+          h.server.drop('ghost');
+          async.elapse(const Duration(seconds: 60));
+
+          expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+          expect(h.camera.isOpen, isFalse);
+          expect(h.controller.viewerCount, 0);
+        });
+      });
+    });
+
+    group('開著「需要配對碼」', () {
+      Future<void> joinWith(
+        String viewerId,
+        String address,
+        String code,
+      ) async {
+        h.server.addresses[viewerId] = address;
+        h.server.receive(viewerId, JoinMessage(name: '阿明', code: code));
+        await pumpEventQueue();
+      }
+
+      setUp(() async {
+        h.controller.setPairing(true);
+        await joinWith('mac-1', addressA, '123456');
+        await h.controller.removeViewer('mac-1');
+      });
+
+      test('被擋的位址帶對的配對碼也不收', () async {
+        await joinWith('mac-again', addressA, '123456');
+
+        expect(h.server.dismissed['mac-again'], ByeReason.removed);
+        expect(h.controller.viewerCount, 0);
+      });
+
+      test('被擋的位址帶錯的配對碼：回的是被請出去，不是配對碼不對', () async {
+        await joinWith('mac-again', addressA, '000000');
+
+        expect(h.server.dismissed['mac-again'], ByeReason.removed);
+      });
+
+      test('被擋的位址沒帶配對碼：回的是被請出去，不是請它輸入配對碼', () async {
+        await joinWith('mac-again', addressA, '');
+
+        expect(h.server.dismissed['mac-again'], ByeReason.removed);
+      });
+
+      test('被擋的位址帶錯的配對碼不累計錯誤次數：別人帶對了照常加入', () async {
+        for (var i = 0; i < 15; i++) {
+          await joinWith('guess-$i', addressA, '000000');
+        }
+
+        await joinWith('mac-2', addressB, '123456');
+
+        expect(h.server.dismissed.containsKey('mac-2'), isFalse);
+        expect(h.controller.viewerCount, 1);
+      });
+
+      test('沒被擋的位址帶錯的配對碼照舊回配對碼不對', () async {
+        await joinWith('mac-2', addressB, '000000');
+
+        expect(h.server.dismissed['mac-2'], ByeReason.pairingWrong);
+      });
+    });
+
+    group('不知道位址', () {
+      test('照樣請得出去', () async {
+        await h.join('mac-1', name: '阿明');
+        await h.join('mac-2', name: '小華');
+
+        await h.controller.removeViewer('mac-1');
+
+        expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+        expect(h.links[0].closed, isTrue);
+        expect(h.controller.viewers, [(id: 'mac-2', name: '小華')]);
+      });
+
+      test('之後其他不知道位址的人照常加入，不會全部被擋', () async {
+        await h.join('mac-1');
+        await h.controller.removeViewer('mac-1');
+
+        await h.join('mac-2');
+
+        expect(h.server.dismissed.containsKey('mac-2'), isFalse);
+        expect(h.controller.viewerCount, 1);
+      });
+
+      test('之後不知道位址的連線拿不認得的代號來接回：照舊說不給看了', () async {
+        await h.join('mac-1', session: 's1');
+        await h.controller.removeViewer('mac-1');
+
+        h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+        await pumpEventQueue();
+
+        expect(h.server.dismissed['new-socket'], ByeReason.boardStopped);
+      });
+
+      test('有位址的人照常加入', () async {
+        await h.join('mac-1');
+        await h.controller.removeViewer('mac-1');
+
+        await joinFrom('mac-2', addressA);
+
+        expect(h.controller.viewerCount, 1);
+      });
+    });
+
+    group('按的時機不對', () {
+      test('對同一位連按兩次：第二次什麼都不做，不出錯', () async {
+        await joinFrom('mac-1', addressA);
+        await joinFrom('mac-2', addressB);
+        await h.controller.removeViewer('mac-1');
+        h.server.dismissed.clear();
+
+        await h.controller.removeViewer('mac-1');
+
+        expect(h.server.dismissed, isEmpty);
+        expect(h.controller.viewerCount, 1);
+        expect(h.links[1].closed, isFalse);
+        expect(h.camera.isOpen, isTrue);
+      });
+
+      test('還沒等第一次做完就再按一次：只請出去一次，不出錯', () async {
+        await joinFrom('mac-1', addressA);
+        await joinFrom('mac-2', addressB);
+
+        await Future.wait([
+          h.controller.removeViewer('mac-1'),
+          h.controller.removeViewer('mac-1'),
+        ]);
+
+        expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+        expect(h.controller.viewerCount, 1);
+        expect(h.links[1].closed, isFalse);
+      });
+
+      test('不在看的編號：什麼都不做', () async {
+        await joinFrom('mac-1', addressA);
+
+        await h.controller.removeViewer('stranger');
+
+        expect(h.server.dismissed, isEmpty);
+        expect(h.controller.viewerCount, 1);
+        expect(h.links.single.closed, isFalse);
+        expect(h.camera.isOpen, isTrue);
+      });
+
+      test('不在看的編號：它的位址不會被記成被擋', () async {
+        await joinFrom('mac-1', addressA);
+        h.server.addresses['stranger'] = addressB;
+
+        await h.controller.removeViewer('stranger');
+        await joinFrom('mac-2', addressB);
+
+        expect(h.server.dismissed, isEmpty);
+        expect(h.controller.viewerCount, 2);
+      });
+
+      test('已經自己離開的人：什麼都不做，它的位址之後還能加入', () async {
+        await joinFrom('mac-1', addressA);
+        h.server.receive('mac-1', const ByeMessage(ByeReason.viewerLeft));
+        await pumpEventQueue();
+
+        await h.controller.removeViewer('mac-1');
+        await joinFrom('mac-again', addressA);
+
+        expect(h.server.dismissed, isEmpty);
+        expect(h.controller.viewerCount, 1);
+      });
+
+      test('沒註冊時按：什麼都不做，不出錯', () async {
+        await h.controller.unregister();
+
+        await h.controller.removeViewer('mac-1');
+
+        expect(h.server.dismissed, isEmpty);
+        expect(h.controller.state, BoardState.unregistered);
+      });
+
+      test('它的加入還沒做完就按：排在加入後面，做完加入再請出去', () async {
+        await h.controller.unregister();
+        await h.controller.register('教室白板');
+        h.camera.openGate = Completer<void>();
+        h.server.addresses['mac-1'] = addressA;
+        h.server.receive('mac-1', const JoinMessage());
+        await pumpEventQueue();
+
+        final removing = h.controller.removeViewer('mac-1');
+        h.camera.openGate!.complete();
+        await removing;
+
+        expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+        expect(h.controller.viewerCount, 0);
+        expect(h.links.single.closed, isTrue);
+        expect(h.camera.isOpen, isFalse);
+      });
+
+      test('請出去之後馬上按「不給看了」：被請出去的那位收到的原因不會被改掉', () async {
+        await joinFrom('mac-1', addressA);
+        await joinFrom('mac-2', addressB);
+
+        await Future.wait([
+          h.controller.removeViewer('mac-1'),
+          h.controller.stopShowing(),
+        ]);
+
+        expect(h.server.dismissed, {
+          'mac-1': ByeReason.removed,
+          'mac-2': ByeReason.boardStopped,
+        });
+        expect(h.camera.isOpen, isFalse);
+      });
+    });
+
+    group('跟換連線接回有關的', () {
+      test('被請出去的人拿原本的代號來接回：告訴它是被請出去的，不接', () async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        await joinFrom('mac-2', addressB, session: 's2');
+        await h.controller.removeViewer('mac-1');
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+        await pumpEventQueue();
+
+        expect(h.server.dismissed['new-socket'], ByeReason.removed);
+        expect(h.server.adopted, isEmpty);
+        expect(h.controller.viewers.map((viewer) => viewer.id), ['mac-2']);
+      });
+
+      test('被擋的位址拿根本不存在的代號來接回：也是被請出去', () async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        await h.controller.removeViewer('mac-1');
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive('new-socket', const ResumeMessage(session: '亂編的'));
+        await pumpEventQueue();
+
+        expect(h.server.dismissed['new-socket'], ByeReason.removed);
+      });
+
+      test('別的位址拿被請出去那位的代號來接回：不接，照舊說不給看了', () async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        await joinFrom('mac-2', addressB, session: 's2');
+        await h.controller.removeViewer('mac-1');
+
+        h.server.addresses['new-socket'] = '192.168.43.99';
+        h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+        await pumpEventQueue();
+
+        expect(h.server.dismissed['new-socket'], ByeReason.boardStopped);
+        expect(h.server.adopted, isEmpty);
+        expect(h.controller.viewerCount, 1);
+      });
+
+      test('版本不同的接回照舊先回版本不同', () async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        await h.controller.removeViewer('mac-1');
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive(
+          'new-socket',
+          const ResumeMessage(session: 's1', protocol: 999),
+        );
+        await pumpEventQueue();
+
+        expect(h.server.dismissed['new-socket'], ByeReason.versionMismatch);
+      });
+
+      test('撤銷註冊再註冊之後，原本被擋的位址來接回：照舊說不給看了', () async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        await h.controller.removeViewer('mac-1');
+        await h.controller.unregister();
+        await h.controller.register('教室白板');
+
+        h.server.addresses['new-socket'] = addressA;
+        h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+        await pumpEventQueue();
+
+        expect(h.server.dismissed['new-socket'], ByeReason.boardStopped);
+      });
+
+      test('換連線接回之後位址變了：請出去時擋的是現在的位址', () async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+        await pumpEventQueue();
+        // 真的伺服器在接回之後，這位鄉民端的位址就是新連線的位址。
+        h.server.addresses['mac-1'] = addressB;
+
+        await h.controller.removeViewer('mac-1');
+        await joinFrom('mac-again', addressB);
+
+        expect(h.server.dismissed['mac-again'], ByeReason.removed);
+      });
+
+      test('換連線接回之後位址變了：原本的位址沒有被擋', () async {
+        await joinFrom('mac-1', addressA, session: 's1');
+        h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+        await pumpEventQueue();
+        h.server.addresses['mac-1'] = addressB;
+
+        await h.controller.removeViewer('mac-1');
+        await joinFrom('mac-other', addressA);
+
+        expect(h.server.dismissed.containsKey('mac-other'), isFalse);
+        expect(h.controller.viewerCount, 1);
+      });
+
+      test('連線斷著、還在等它接回時請出去：用加入時的位址擋', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          h.server.addresses['mac-1'] = addressA;
+          h.server.receive('mac-1', const JoinMessage(session: 's1'));
+          async.flushMicrotasks();
+          h.server.receive('mac-1', const AnswerMessage(sdp: 'v=0'));
+          async.flushMicrotasks();
+          h.server.drop('mac-1');
+          // 連線斷了，伺服器已經問不到它的位址。
+          h.server.addresses.remove('mac-1');
+          async.elapse(const Duration(seconds: 2));
+          expect(h.controller.viewerCount, 1, reason: '還在等它接回來');
+
+          h.controller.removeViewer('mac-1');
+          async.flushMicrotasks();
+          h.server.addresses['mac-again'] = addressA;
+          h.server.receive('mac-again', const JoinMessage(session: 's9'));
+          async.flushMicrotasks();
+
+          expect(h.controller.viewerCount, 0);
+          expect(h.server.dismissed['mac-again'], ByeReason.removed);
+          expect(h.camera.isOpen, isFalse);
+        });
+      });
+
+      test('換連線接回後位址變了、之後連線又斷著時請出去：擋的是接回時的位址', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          h.server.addresses['mac-1'] = addressA;
+          h.server.receive('mac-1', const JoinMessage(session: 's1'));
+          async.flushMicrotasks();
+          h.server.receive('mac-1', const AnswerMessage(sdp: 'v=0'));
+          async.flushMicrotasks();
+          // 接回之後，伺服器回報的是新連線的位址。
+          h.server.addresses['mac-1'] = addressB;
+          h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+          async.flushMicrotasks();
+          h.server.drop('mac-1');
+          h.server.addresses.remove('mac-1');
+          async.elapse(const Duration(seconds: 2));
+
+          h.controller.removeViewer('mac-1');
+          async.flushMicrotasks();
+          h.server.addresses['mac-again'] = addressB;
+          h.server.receive('mac-again', const JoinMessage());
+          async.flushMicrotasks();
+
+          expect(h.server.dismissed['mac-again'], ByeReason.removed);
+        });
+      });
+
+      test('連線斷著時被請出去，之後它來接回：告訴它是被請出去的', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          h.server.addresses['mac-1'] = addressA;
+          h.server.receive('mac-1', const JoinMessage(session: 's1'));
+          async.flushMicrotasks();
+          h.server.receive('mac-1', const AnswerMessage(sdp: 'v=0'));
+          async.flushMicrotasks();
+          h.server.drop('mac-1');
+          h.server.addresses.remove('mac-1');
+          async.flushMicrotasks();
+          h.controller.removeViewer('mac-1');
+          async.flushMicrotasks();
+
+          h.server.addresses['new-socket'] = addressA;
+          h.server.receive('new-socket', const ResumeMessage(session: 's1'));
+          async.elapse(const Duration(seconds: 30));
+
+          expect(h.server.dismissed['new-socket'], ByeReason.removed);
+          expect(h.server.adopted, isEmpty);
+          expect(h.controller.viewerCount, 0);
+        });
+      });
+    });
+
+    group('跟時間有關的', () {
+      test('被請出去的人本來還沒回覆連線資訊：之後不會再被結束一次、原因不會被改掉', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          for (final (id, address) in [
+            ('mac-1', addressA),
+            ('mac-2', addressB),
+          ]) {
+            h.server.addresses[id] = address;
+            h.server.receive(id, const JoinMessage());
+            async.flushMicrotasks();
+          }
+          h.server.receive('mac-2', const AnswerMessage(sdp: 'v=0'));
+          async.flushMicrotasks();
+
+          h.controller.removeViewer('mac-1');
+          async.elapse(const Duration(seconds: 60));
+
+          expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+          expect(h.controller.viewerCount, 1);
+          expect(h.camera.isOpen, isTrue);
+        });
+      });
+
+      test('被請出去的人的視訊連線之後才回報斷線：不影響其他人', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          for (final (id, address, session) in [
+            ('mac-1', addressA, 's1'),
+            ('mac-2', addressB, 's2'),
+          ]) {
+            h.server.addresses[id] = address;
+            h.server.receive(id, JoinMessage(session: session));
+            async.flushMicrotasks();
+            h.server.receive(id, const AnswerMessage(sdp: 'v=0'));
+            async.flushMicrotasks();
+          }
+
+          h.controller.removeViewer('mac-1');
+          async.flushMicrotasks();
+          h.links[0].lose();
+          async.elapse(const Duration(seconds: 60));
+
+          expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+          expect(h.controller.viewerCount, 1);
+          expect(h.links[1].closed, isFalse);
+        });
+      });
+
+      test('被請出去的人的連線之後才通報斷線：不影響其他人', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          for (final (id, address, session) in [
+            ('mac-1', addressA, 's1'),
+            ('mac-2', addressB, 's2'),
+          ]) {
+            h.server.addresses[id] = address;
+            h.server.receive(id, JoinMessage(session: session));
+            async.flushMicrotasks();
+            h.server.receive(id, const AnswerMessage(sdp: 'v=0'));
+            async.flushMicrotasks();
+          }
+
+          h.controller.removeViewer('mac-1');
+          async.flushMicrotasks();
+          h.server.drop('mac-1');
+          async.elapse(const Duration(seconds: 60));
+
+          expect(h.server.dismissed, {'mac-1': ByeReason.removed});
+          expect(h.controller.viewerCount, 1);
+          expect(h.camera.isOpen, isTrue);
+        });
+      });
+
+      test('過了很久，被請出去的位址還是被擋（不會自己解除）', () {
+        fakeAsync((async) {
+          registerFresh(async);
+          h.server.addresses['mac-1'] = addressA;
+          h.server.receive('mac-1', const JoinMessage());
+          async.flushMicrotasks();
+          h.controller.removeViewer('mac-1');
+          async.elapse(const Duration(hours: 3));
+
+          h.server.addresses['mac-again'] = addressA;
+          h.server.receive('mac-again', const JoinMessage());
+          async.flushMicrotasks();
+
+          expect(h.server.dismissed['mac-again'], ByeReason.removed);
+        });
+      });
+    });
+  });
 }

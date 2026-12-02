@@ -35,6 +35,14 @@ abstract interface class SignalServer {
   /// 而且不會從 [disconnections] 通報，因為這位鄉民端並沒有離開。
   void adopt({required String viewerId, required String from});
 
+  /// 這個鄉民端的連線現在還在不在。訊息是排隊處理的，輪到它的時候對方可能
+  /// 早就斷線了。
+  bool isConnected(String viewerId);
+
+  /// 這個鄉民端是從哪個位址連進來的；它已經斷線或不知道時是空字串。
+  /// 換連線接回（[adopt]）之後，回傳的是新連線的位址。
+  String addressOf(String viewerId);
+
   /// 停止接受連線，並告訴所有連著的鄉民端看板撤銷註冊了。
   /// 沒有啟動時呼叫也不會出錯。
   Future<void> stop();
@@ -175,7 +183,7 @@ class WebSocketSignalServer implements SignalServer {
         return;
       }
       socket.pingInterval = _pingInterval;
-      final peer = _Peer(socket, 'viewer-${_nextId++}', free);
+      final peer = _Peer(socket, 'viewer-${_nextId++}', free, address);
       _peers[peer.id] = peer;
       peer.silence = Timer(silenceTimeout, () => _close(peer));
       socket.add(HelloMessage(name: boardName).encode());
@@ -315,6 +323,12 @@ class WebSocketSignalServer implements SignalServer {
       _peers[viewerId]?.socket.add(bytes);
 
   @override
+  bool isConnected(String viewerId) => _peers.containsKey(viewerId);
+
+  @override
+  String addressOf(String viewerId) => _peers[viewerId]?.address ?? '';
+
+  @override
   Future<void> dismiss(String viewerId, ByeReason reason) async {
     final peer = _peers.remove(viewerId);
     if (peer == null) return;
@@ -336,7 +350,10 @@ class WebSocketSignalServer implements SignalServer {
 
 /// 一條連進來的連線，以及它目前代表哪一位鄉民端。
 class _Peer {
-  _Peer(this.socket, this.id, this.free);
+  _Peer(this.socket, this.id, this.free, this.address);
+
+  /// 對方連進來的位址。
+  final String address;
 
   /// 把這條連線佔的名額還回去。重複呼叫只算一次。
   final void Function() free;

@@ -81,6 +81,10 @@ class BoardController extends ChangeNotifier {
   /// 帶同一個代號接回來（見 core 的 `recovery.dart`）。
   final Map<String, String> _sessions = {};
 
+  /// 每個鄉民端加入時是從哪個位址連進來的。被「請出去」時要記下這個位址；
+  /// 那時它的連線可能剛好斷著（還在等它接回），問不到，所以加入時就先記。
+  final Map<String, String> _addresses = {};
+
   /// 鄉民端的連線斷掉之後，這麼久之內還讓它接回來。
   final Duration _resumeGrace;
   final Map<String, Timer> _graceTimers = {};
@@ -135,6 +139,12 @@ class BoardController extends ChangeNotifier {
 
   /// 正在看的鄉民端數量。
   int get viewerCount => _session.viewerCount;
+
+  /// 正在看的鄉民端和它們的名稱，照加入的先後排。畫面用它列出每一位。
+  List<({String id, String name})> get viewers => [
+    for (final entry in _recorders.names.entries)
+      if (_links.containsKey(entry.key)) (id: entry.key, name: entry.value),
+  ];
 
   /// 看板端自己看的鏡頭預覽。
   CameraSource get camera => _camera;
@@ -268,6 +278,21 @@ class BoardController extends ChangeNotifier {
     if (state != BoardState.showing) return;
     await _endAllViewers(ByeReason.boardStopped);
     notifyListeners();
+  });
+
+  /// 「請出去」：只結束這一個鄉民端，其他人照常看。這次註冊期間從同一個位址
+  /// 再來加入都不收（規則在 core 的 [BoardSession.removeViewer]）。
+  Future<void> removeViewer(String viewerId) => _serial(() async {
+    if (!_links.containsKey(viewerId)) return;
+    // 連線還在就用現在的位址（換連線接回過的話位址可能變了），斷著就用加入時記的。
+    final now = _server.addressOf(viewerId);
+    final address = now.isNotEmpty ? now : (_addresses[viewerId] ?? '');
+    if (!_session.removeViewer(viewerId, address: address)) return;
+    debugPrint(
+      '把鄉民端 $viewerId 請出去${address.isEmpty ? '（不知道它的位址，沒辦法擋它再來）' : ''}',
+    );
+    await _server.dismiss(viewerId, ByeReason.removed);
+    await _viewerGone(viewerId);
   });
 
   /// 重新找一次手機在區域網路上的位址。註冊之後換了 Wi-Fi 或開關熱點，
@@ -597,6 +622,21 @@ class BoardController extends ChangeNotifier {
       await _server.dismiss(viewerId, ByeReason.versionMismatch);
       return;
     }
+    // 訊息是排隊處理的，輪到這則加入時對方可能已經斷線（等太久自己放棄了）。
+    // 這時不替它開鏡頭、建連線。也因為連線不在就問不到位址：不擋在這裡的話，
+    // 被請出去的位址可以「送出加入就斷線」躲過下面的檢查，拿到一個觀看代號，
+    // 再換一條連線接回來。
+    if (!_server.isConnected(viewerId)) {
+      debugPrint('鄉民端 $viewerId 的加入輪到時連線已經不在，不處理');
+      return;
+    }
+    // 這次註冊期間被請出去過的位址不收。放在配對碼之前：不讓它拿來試配對碼。
+    final address = _server.addressOf(viewerId);
+    if (_session.isRemoved(address)) {
+      debugPrint('鄉民端 $viewerId 的位址被請出去過，不收');
+      await _server.dismiss(viewerId, ByeReason.removed);
+      return;
+    }
     // 有要求配對碼時，帶對了才往下做（才開鏡頭、才建連線）。
     final pairing = _pairing.check(join.code, _pairingClock.elapsed);
     if (pairing != PairingResult.ok) {
@@ -627,6 +667,7 @@ class BoardController extends ChangeNotifier {
       final link = await _createLink();
       _links[viewerId] = link;
       _recorders.joined(viewerId, join.name);
+      _addresses[viewerId] = address;
       if (join.session.isNotEmpty) _sessions[join.session] = viewerId;
       _session.viewerJoined(viewerId);
       notifyListeners();
@@ -691,7 +732,13 @@ class BoardController extends ChangeNotifier {
     if (viewerId == null || !_links.containsKey(viewerId)) {
       // 不認得：它已經被當成離開了，或看板端重新註冊過。請它從頭來。
       debugPrint('連線 $socketId 要接回一次不認得的觀看');
-      await _server.dismiss(socketId, ByeReason.boardStopped);
+      // 被請出去時那則通知可能沒送到（它的連線正卡著），這時它會來接回：
+      // 照實告訴它是被請出去的，不要說成「不給看了」。
+      final removed = _session.isRemoved(_server.addressOf(socketId));
+      await _server.dismiss(
+        socketId,
+        removed ? ByeReason.removed : ByeReason.boardStopped,
+      );
       return;
     }
     if (socketId == viewerId) return;
@@ -706,6 +753,8 @@ class BoardController extends ChangeNotifier {
     debugPrint('鄉民端 $viewerId 換了一條新的連線接回來');
     _graceTimers.remove(viewerId)?.cancel();
     _server.adopt(viewerId: viewerId, from: socketId);
+    final adopted = _server.addressOf(viewerId);
+    if (adopted.isNotEmpty) _addresses[viewerId] = adopted;
     // 換連線的那一下，「我要抄錄」「抄錄完了」可能沒送到：以它現在說的為準。
     final recording = resume.recording;
     if (recording != null && recording != _recorders.isRecording(viewerId)) {
@@ -805,6 +854,7 @@ class BoardController extends ChangeNotifier {
     _videoTimers.remove(viewerId)?.cancel();
     _cancelGiveUps(viewerId);
     _sessions.removeWhere((_, id) => id == viewerId);
+    _addresses.remove(viewerId);
     _dropShotTraces(viewerId);
     final link = _links.remove(viewerId);
     _recorders.left(viewerId);
@@ -822,6 +872,7 @@ class BoardController extends ChangeNotifier {
     _links.clear();
     _recorders.clear();
     _sessions.clear();
+    _addresses.clear();
     _cancelGiveUps();
     _dropShotTraces();
     for (final timer in [
