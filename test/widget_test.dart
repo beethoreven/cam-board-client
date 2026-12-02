@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cam_board_client/main.dart';
 import 'package:cam_board_core/cam_board_core.dart';
 import 'package:flutter/material.dart';
@@ -53,6 +55,29 @@ void main() {
       expect(find.text('192.168.43.1:47800'), findsOneWidget);
       expect(find.text('撤銷註冊'), findsOneWidget);
       expect(h.advertiser.advertisedName, '教室白板');
+    });
+
+    testWidgets('註冊還在進行時，不說找不到區域網路位址', (tester) async {
+      h.camera.permissionGate = Completer<void>();
+      await pumpApp(tester);
+      await tester.enterText(find.byType(TextField), '教室白板');
+      await tester.tap(find.text('註冊'));
+      await tester.pump();
+
+      expect(find.text('等候中'), findsOneWidget);
+      expect(find.textContaining('找不到區域網路位址'), findsNothing);
+
+      h.camera.permissionGate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('192.168.43.1:47800'), findsOneWidget);
+    });
+
+    testWidgets('註冊完成後真的沒有位址，才說找不到區域網路位址', (tester) async {
+      h.lanAddress = null;
+      await pumpApp(tester);
+      await register(tester);
+
+      expect(find.textContaining('找不到區域網路位址'), findsOneWidget);
     });
 
     testWidgets('「需要配對碼」預設關；打開後顯示配對碼，註冊後也看得到', (tester) async {

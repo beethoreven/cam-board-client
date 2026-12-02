@@ -149,12 +149,14 @@ class _Registered extends StatelessWidget {
         const SizedBox(height: 8),
         Text('等候中', style: theme.titleMedium, textAlign: TextAlign.center),
         const SizedBox(height: 32),
-        Text(
-          address == null
-              ? '找不到區域網路位址，請確認手機已經連上 Wi-Fi 或開啟熱點'
-              : '鄉民端找不到這個看板時，請手動輸入：',
-          textAlign: TextAlign.center,
-        ),
+        // 註冊還在進行時位址還沒去找，這時是空的不代表找不到，先不說話。
+        if (address != null || !controller.busy)
+          Text(
+            address == null
+                ? '找不到區域網路位址，請確認手機已經連上 Wi-Fi 或開啟熱點'
+                : '鄉民端找不到這個看板時，請手動輸入：',
+            textAlign: TextAlign.center,
+          ),
         if (address != null) ...[
           const SizedBox(height: 8),
           SelectableText(

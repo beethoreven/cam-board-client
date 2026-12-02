@@ -178,8 +178,12 @@ class FakeCamera implements CameraSource {
 
   @override
   Future<void> ensurePermission() async {
+    await permissionGate?.future;
     if (permissionDenied) throw Exception('使用者拒絕相機權限');
   }
+
+  /// 確認權限要等這個完成，用來模擬註冊停在半路。null 時馬上回來。
+  Completer<void>? permissionGate;
 
   /// 開鏡頭要等這個完成，用來模擬開鏡頭要花時間。null 時馬上開好。
   Completer<void>? openGate;
