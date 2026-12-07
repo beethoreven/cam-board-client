@@ -1,7 +1,7 @@
 name: cam_board_client
 description: "cam-board 看板端"
 publish_to: none
-version: 1.5.0+7
+version: 1.6.0+8
 
 environment:
   sdk: ^3.13.7
