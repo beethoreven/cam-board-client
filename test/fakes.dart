@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:cam_board_client/board_controller.dart';
 import 'package:cam_board_client/services/background_keeper.dart';
 import 'package:cam_board_client/services/board_advertiser.dart';
+import 'package:cam_board_client/services/board_alerts.dart';
 import 'package:cam_board_client/services/camera_source.dart';
 import 'package:cam_board_client/services/name_store.dart';
 import 'package:cam_board_client/services/screen_awake.dart';
@@ -100,8 +101,30 @@ class FakeServer implements SignalServer {
       sentBytes.putIfAbsent(viewerId, () => []).add(bytes);
 
   @override
-  Future<void> dismiss(String viewerId, ByeReason reason) async =>
-      dismissed[viewerId] = reason;
+  Future<void> dismiss(String viewerId, ByeReason reason) async {
+    dismissed[viewerId] = reason;
+    onDismiss?.call(viewerId);
+    await dismissGate?.future;
+  }
+
+  /// 有鄉民端被結束的那一刻要做的事，用來看那時候別的東西是什麼狀態。
+  void Function(String viewerId)? onDismiss;
+
+  /// 結束鄉民端時卡在這裡，模擬對方連著卻不收資料。null 時馬上做完。
+  Completer<void>? dismissGate;
+
+  /// 開始觀看的鄉民端，照順序。
+  final List<String> watching = [];
+
+  /// 設成 true 時模擬看的人已經滿了。
+  bool full = false;
+
+  @override
+  bool startWatching(String viewerId) {
+    if (full) return false;
+    watching.add(viewerId);
+    return true;
+  }
 
   /// 接回的紀錄：哪一條新連線接手了哪一位鄉民端。
   final List<({String viewerId, String from})> adopted = [];
@@ -198,10 +221,24 @@ class FakeCamera implements CameraSource {
     openCount++;
     await openGate?.future;
     isOpen = true;
+    sending = true;
   }
 
+  /// 畫面有沒有在送出去。每次開鏡頭都會恢復。
+  bool sending = false;
+
+  /// 模擬相機服務出錯，鏡頭關不掉。
+  bool failOnClose = false;
+
   @override
-  Future<void> close() async => isOpen = false;
+  void stopSending() => sending = false;
+
+  @override
+  Future<void> close() async {
+    if (failOnClose) throw Exception('鏡頭關不掉');
+    isOpen = false;
+    sending = false;
+  }
 
   @override
   Future<void> switchCamera() async {
@@ -285,8 +322,21 @@ class FakeLink implements ViewerLink {
   Future<void> addCandidate(CandidateMessage candidate) async =>
       candidates.add(candidate);
 
+  /// 還有沒有在把畫面送給這個鄉民端。
+  bool sending = true;
+
   @override
-  Future<void> close() async => closed = true;
+  void stopSending() => sending = false;
+
+  /// 關連線要等這個完成，用來模擬關不掉。null 時馬上關好。
+  Completer<void>? closeGate;
+
+  @override
+  Future<void> close() async {
+    sending = false;
+    await closeGate?.future;
+    closed = true;
+  }
 }
 
 class FakeScreenAwake implements ScreenAwake {
@@ -313,6 +363,38 @@ class FakeBackgroundKeeper implements BackgroundKeeper {
   Future<void> stop() async => running = false;
 }
 
+/// 記下發過哪些通知。
+class FakeAlerts implements BoardAlerts {
+  /// 發過的，照順序：'joined 阿明'、'clear'、'unregistered 原因'。
+  final List<String> log = [];
+
+  /// 「有人正在看」的那一則現在還在不在通知列上。
+  bool get viewerShown {
+    final relevant = log.where(
+      (l) => l.startsWith('joined') || l.startsWith('clear'),
+    );
+    return relevant.isNotEmpty && relevant.last.startsWith('joined');
+  }
+
+  void Function()? _onStopShowing;
+
+  /// 模擬使用者在通知上按了「不給看了」。
+  void pressStopShowing() => _onStopShowing?.call();
+
+  @override
+  Future<void> viewerJoined(String name) async => log.add('joined $name');
+
+  @override
+  Future<void> clearViewers() async => log.add('clear');
+
+  @override
+  Future<void> autoUnregistered(String why) async =>
+      log.add('unregistered $why');
+
+  @override
+  set onStopShowing(void Function()? handler) => _onStopShowing = handler;
+}
+
 /// 一組假服務，加上用它們建好的 [BoardController]。
 class Harness {
   final advertiser = FakeAdvertiser();
@@ -320,8 +402,15 @@ class Harness {
   final camera = FakeCamera();
   final awake = FakeScreenAwake();
   final background = FakeBackgroundKeeper();
+  final alerts = FakeAlerts();
   FakeNameStore store = FakeNameStore();
   String? lanAddress = '192.168.43.1';
+
+  /// 同時還連著的其他區域網路的位址。
+  List<String> otherAddresses = [];
+
+  /// 經過的時間。null 時用真的時間；用假時鐘的測試要自己給。
+  Duration Function()? elapsed;
   bool failOnCreateLink = false;
 
   /// 建立過的視訊連線，照建立順序。
@@ -338,6 +427,9 @@ class Harness {
 
   /// 註冊期間多久重找一次位址。預設不找（零），要測這件事的測試自己設。
   Duration addressRefreshEvery = Duration.zero;
+
+  /// 多久沒有人看就自動撤銷註冊。預設不算（零），要測這件事的測試自己設。
+  Duration idleLimit = Duration.zero;
 
   /// 一張照片多久沒被確認就放棄。
   Duration shotGiveUpAfter = const Duration(seconds: 10);
@@ -361,6 +453,10 @@ class Harness {
     },
     screenAwake: awake,
     background: background,
+    alerts: alerts,
+    listAddresses: () async => [?lanAddress, ...otherAddresses],
+    elapsed: elapsed,
+    idleLimit: idleLimit,
   );
 
   /// 模擬一個鄉民端加入，並等看板端處理完。

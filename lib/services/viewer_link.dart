@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:cam_board_core/cam_board_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'camera_source.dart';
@@ -23,6 +26,9 @@ abstract interface class ViewerLink {
 
   /// 收到鄉民端的一條網路路徑。
   Future<void> addCandidate(CandidateMessage candidate);
+
+  /// 馬上不再把畫面送給這個鄉民端，不用等。連線還在，之後要再 [close]。
+  void stopSending();
 
   Future<void> close();
 }
@@ -173,6 +179,14 @@ class WebRtcViewerLink implements ViewerLink {
   @override
   Future<void> addCandidate(CandidateMessage candidate) =>
       _candidates.add(candidate);
+
+  @override
+  void stopSending() => unawaited(
+    _sender.replaceTrack(null).catchError((Object e) {
+      // 連線可能剛好關掉了，那也一樣不會再送。
+      debugPrint('停止送出畫面時出錯：$e');
+    }),
+  );
 
   @override
   Future<void> close() async {

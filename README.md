@@ -37,9 +37,19 @@ cam-board/                 ← meta-repo，本身不部署
 
 處理「加入」要開鏡頭、建連線，中間會等好幾次。不排隊的話，空檔裡另一個鄉民端加入會讓鏡頭開兩次，同一個鄉民端這時斷線則會留下一條沒人的連線、鏡頭關不掉。所以加入、離開、不給看了、撤銷註冊都是一件做完才做下一件。
 
+### 結束觀看時先切斷，再告訴對方
+
+排隊的事不能等對方：鄉民端可能連著卻不收資料（網路卡住時就會這樣），等它的話後面的「不給看了」「撤銷註冊」就輪不到了。所以結束一位鄉民端時，先關掉視訊連線和鏡頭，再告訴它原因，而且最多等一秒就直接切斷連線。按下按鈕的當下，不用排隊就先讓畫面停止送出。畫面上的「等候中」代表視訊連線和鏡頭真的都關了。
+
+切斷要直接關最底層的連線（`limited_door.dart` 的 `Arrival`）：dart:io 的加密連線在還有資料沒送完時，`destroy()` 不會真的斷線。
+
+### 註冊同意的是當時那個網路
+
+註冊代表同意讓那個網路上的人看。手機之後連到別的網路時，先不收新的鄉民端：App 在畫面上就問要不要在新的網路繼續；不在畫面上，離開原本的網路一分鐘後自動撤銷註冊並發通知。很久沒有人看也會自動撤銷。App 不在畫面上時有人加入，會用通知說，通知上可以直接按「不給看了」。規則在 `cam_board_core` 的 `network_watch.dart`。網路照位址的前三段認，兩個不同的網路剛好用同一段位址、又在一分鐘內接上時分不出來。
+
 ### 連線入口開在區域網路上，進門前先擋
 
-入口誰都連得到，所以先拒絕幾種不該出現的連線：網頁發出的、不是從區域網路來的、超過連線數上限的、同一個位址開太多條的；連上之後一直不說話、或送來過大資料的（包含把一則訊息拆成很多小塊送的）也會被關掉。這些是擋掉不照規矩的連線，不是驗證身分。需要時可以打開「需要配對碼」，對方要輸入畫面上的數字才給看。有人在看時，畫面上列出每一位，旁邊的「請出去」只結束那一位；這次註冊期間從同一個網路位址再來都不收，撤銷註冊後才重新算。這是照位址認的：同一個位址後面的其他電腦會一起被擋，對方換了位址也擋不住。
+入口誰都連得到，所以先拒絕幾種不該出現的連線：網頁發出的、不是從區域網路來的、同一個位址開太多條的。加密交握和開始觀看都有期限；還沒開始看的跟正在看的分開算名額，滿了就請最早來的那一條離開，不擋後來的。送來過大的資料（包含把一則訊息拆成很多小塊送的）、送得太快、或一直不收資料的會被切斷。數值和規則在 `cam_board_core` 的 `connection_limits.dart`。這些是擋掉不照規矩的連線，不是驗證身分。需要時可以打開「需要配對碼」，對方要輸入畫面上的數字才給看。有人在看時，畫面上列出每一位，旁邊的「請出去」只結束那一位；這次註冊期間從同一個網路位址再來都不收，撤銷註冊後才重新算；有要求配對碼時同時換一組新的。這是照位址認的：同一個位址後面的其他電腦會一起被擋，對方換了位址也擋不住。
 
 ### 連線有加密，但不驗證對方是誰
 
@@ -57,10 +67,12 @@ cam-board/                 ← meta-repo，本身不部署
 | `lib/board_controller.dart` | 看板端的流程 |
 | `lib/screens/board_home.dart` | 畫面 |
 | `lib/services/signal_server.dart` | 讓鄉民端連進來的入口 |
-| `lib/services/guarded_socket.dart` | 升級成 WebSocket，並限制每一則訊息的大小 |
+| `lib/services/limited_door.dart` | 自己接受連線、做加密交握，才限制得了數量、切斷得了 |
+| `lib/services/guarded_socket.dart` | 升級成 WebSocket，並限制訊息的大小、速度，和堆著送不出去的資料 |
 | `lib/services/tls_identity.dart` | 產生加密連線用的臨時金鑰與憑證 |
 | `lib/services/board_advertiser.dart` | 在區域網路上廣播 |
 | `lib/services/background_keeper.dart`、`android/.../BoardService.kt` | 註冊期間的前景服務，讓 App 在背景也能繼續 |
+| `lib/services/board_alerts.dart`、`android/.../BoardAlerts.kt` | App 不在畫面上時會響的通知 |
 | `lib/services/camera_source.dart`、`viewer_link.dart` | 鏡頭、對每個鄉民端的視訊連線 |
 | `android/.../CameraControl.kt` | 縮放、對焦、擷取畫面 |
 | `test/` | 單元測試與畫面測試，`fakes.dart` 是假的服務 |
@@ -68,6 +80,7 @@ cam-board/                 ← meta-repo，本身不部署
 ### 已知限制
 
 - 註冊期間通知列上會一直有一則通知，這是讓 App 退到背景、螢幕關掉後還能繼續給看的代價。把 App 從最近使用滑掉就等於結束，看板會從清單上消失。
+- 不允許通知時，App 不在畫面上就看不到「有人在看」和「已經自動撤銷註冊」，但該停的照樣會停。
 - 同一個區域網路上的人都連得進來，除非打開「需要配對碼」。
 - 只有 Android 版。
 
@@ -125,7 +138,7 @@ fvm flutter build apk --release --target-platform android-arm64
 
 ### 4. 用自己的金鑰簽章（選用）
 
-Android 靠簽章判斷新版能不能蓋過舊版。照 `android/key.properties.example` 建立 `android/key.properties`，填上金鑰檔的位置、別名和密碼；這個檔不進版本控制。沒有這個檔時會用開發用的金鑰簽章，裝得起來，但之後換了金鑰就得先移除舊版。
+Android 靠簽章判斷新版能不能蓋過舊版。照 `android/key.properties.example` 建立 `android/key.properties`，填上金鑰檔的位置、別名和密碼；這個檔不進版本控制。沒有這個檔時正式版會建置失敗，開發版不受影響。只是要在自己的手機上試正式版，加上 `-P allowDebugSigning=true` 改用開發用的金鑰簽章：裝得起來，但之後換了金鑰就得先移除舊版，也不能拿去發佈。
 
 ## Part C. 環境變數總覽
 
@@ -172,9 +185,19 @@ An open camera drains the battery and heats the phone, and nothing shows the cam
 
 Handling a join opens the camera and sets up a connection, with several waits in between. Without a queue, another viewer joining during a gap would open the camera twice, and the same viewer disconnecting then would leave an ownerless connection and a camera that never closes. So joins, leaves, "不給看了" (stop showing) and unregistering each finish before the next begins.
 
+### Ending a viewing cuts first and explains afterwards
+
+Nothing in the queue may wait for the other side. A viewer can stay connected without reading anything (a stuck network does exactly that), and waiting for it would keep "不給看了" and unregistering from ever running. So ending a viewer closes its video link and the camera first, then tells it why, and cuts the connection after one second at most. The moment a button is pressed, the picture stops being sent without waiting for the queue. "等候中" (waiting) on screen means the video links and the camera really are closed.
+
+Cutting means closing the lowest-level connection directly (`Arrival` in `limited_door.dart`): `destroy()` on a dart:io encrypted connection does not actually disconnect while data is still waiting to be sent.
+
+### Registering is consent for the network at that moment
+
+Registering agrees to let people on that network watch. When the phone later joins another network, new viewers are held off: if the app is on screen it asks whether to continue there; if not, it unregisters itself one minute after leaving the original network and posts a notification. It also unregisters itself when nobody has watched for a long time. When someone joins while the app is not on screen, a notification says so and offers "不給看了" directly. The rules are in `network_watch.dart` of `cam_board_core`. A network is recognised by the first three parts of the address, so two different networks that happen to share them cannot be told apart if the phone moves between them within a minute.
+
 ### The entry point is on the local network, so it screens connections first
 
-Anyone can reach the entry point, so a few kinds of connection are refused up front: ones made by web pages, ones not from the local network, ones beyond the connection limit, and too many from one address; connections that stay silent or send oversized data (including one message split into many small pieces) are closed too. This screens out misbehaving connections; it is not identity verification. When needed, "需要配對碼" (require a pairing code) can be switched on so that a viewer must enter the digits shown on screen. While someone is watching, each viewer is listed with a "請出去" (ask to leave) button that ends only that viewer; for the rest of this registration nothing from the same network address is accepted, and unregistering resets it. This goes by address: other computers behind the same address are refused too, and a viewer who changes address is not stopped.
+Anyone can reach the entry point, so a few kinds of connection are refused up front: ones made by web pages, ones not from the local network, and too many from one address. The encrypted handshake and the start of viewing each have a deadline. Connections that are not watching yet are counted separately from those that are; when they are full, the earliest one gives way instead of newcomers being refused. Connections that send oversized data (including one message split into many small pieces), send too fast, or never read are cut. The numbers and rules are in `connection_limits.dart` of `cam_board_core`. This screens out misbehaving connections; it is not identity verification. When needed, "需要配對碼" (require a pairing code) can be switched on so that a viewer must enter the digits shown on screen. While someone is watching, each viewer is listed with a "請出去" (ask to leave) button that ends only that viewer; for the rest of this registration nothing from the same network address is accepted, and unregistering resets it; if a pairing code is required, a new one is issued at the same time. This goes by address: other computers behind the same address are refused too, and a viewer who changes address is not stopped.
 
 ### The connection is encrypted, but the peer is not verified
 
@@ -192,10 +215,12 @@ Zoom, focus and frame capture go through hand-written Android code (`android/...
 | `lib/board_controller.dart` | The board side's flow |
 | `lib/screens/board_home.dart` | The screen |
 | `lib/services/signal_server.dart` | The entry point viewers connect to |
-| `lib/services/guarded_socket.dart` | Upgrades to WebSocket and caps the size of each message |
+| `lib/services/limited_door.dart` | Accepts connections and does the encrypted handshake itself, so they can be counted and cut |
+| `lib/services/guarded_socket.dart` | Upgrades to WebSocket and caps message size, message rate and unsent data |
 | `lib/services/tls_identity.dart` | Generates the temporary key and certificate for the encrypted connection |
 | `lib/services/board_advertiser.dart` | Advertising on the local network |
 | `lib/services/background_keeper.dart`, `android/.../BoardService.kt` | The foreground service that runs while registered, so the app keeps working in the background |
+| `lib/services/board_alerts.dart`, `android/.../BoardAlerts.kt` | Audible notifications while the app is not on screen |
 | `lib/services/camera_source.dart`, `viewer_link.dart` | The camera; the video link to each viewer |
 | `android/.../CameraControl.kt` | Zoom, focus, frame capture |
 | `test/` | Unit and widget tests; `fakes.dart` holds the fake services |
@@ -203,6 +228,7 @@ Zoom, focus and frame capture go through hand-written Android code (`android/...
 ### Known Limitations
 
 - While registered, a notification stays in the status bar; that is the price of keeping the picture going after the app is sent to the background or the screen is turned off. Swiping the app away from recents ends it, and the board disappears from the list.
+- If notifications are not allowed, "someone is watching" and "unregistered automatically" cannot be seen while the app is not on screen, but whatever should stop still stops.
 - Anyone on the same local network can connect unless "需要配對碼" is switched on.
 - Android only.
 
@@ -260,7 +286,7 @@ The output is `build/app/outputs/flutter-apk/app-release.apk`.
 
 ### 4. Sign with your own key (optional)
 
-Android uses the signature to decide whether a new version may replace an old one. Create `android/key.properties` following `android/key.properties.example`, filling in the key file's location, alias and passwords; this file is not under version control. Without it the debug key is used, which installs fine, but switching keys later means removing the old version first.
+Android uses the signature to decide whether a new version may replace an old one. Create `android/key.properties` following `android/key.properties.example`, filling in the key file's location, alias and passwords; this file is not under version control. Without it a release build fails; debug builds are not affected. To try a release build on your own phone only, add `-P allowDebugSigning=true` to sign with the debug key: it installs fine, but switching keys later means removing the old version first, and it must not be published.
 
 ## Part C. Environment variables
 

@@ -8,6 +8,7 @@ import 'services/camera_source.dart';
 import 'services/lan_address_finder.dart';
 import 'services/name_store.dart';
 import 'services/background_keeper.dart';
+import 'services/board_alerts.dart';
 import 'services/screen_awake.dart';
 import 'services/signal_server.dart';
 import 'services/viewer_link.dart';
@@ -30,17 +31,15 @@ class BoardController extends ChangeNotifier {
     this._videoRestartGrace = videoRestartGrace,
     this._newPairingCode = newPairingCode,
     this._addressRefreshEvery = const Duration(seconds: 10),
+    LanAddressLister? listAddresses,
+    this._alerts = const NoAlerts(),
+    this._idleLimit = idleLimit,
+    Duration Function()? elapsed,
   }) {
-    _messages = _server.messages.listen((incoming) {
-      final message = incoming.message;
-      // 「你還在嗎」要馬上回，不排隊：排在一個正在開鏡頭的加入後面，
-      // 鄉民端等不到回應會以為連線卡住了。
-      if (message is PingMessage) {
-        _server.send(incoming.viewerId, PongMessage(message.n));
-        return;
-      }
-      _serial(() => _onMessage(incoming));
-    });
+    _elapsed = elapsed ?? () => _clock.elapsed;
+    _listAddresses = listAddresses ?? () async => [?await _findAddress()];
+    _messages = _server.messages.listen(_received);
+    _alerts.onStopShowing = stopShowing;
     _disconnections = _server.disconnections.listen(
       (viewerId) => _serial(() {
         debugPrint('鄉民端 $viewerId 的連線斷了');
@@ -58,6 +57,7 @@ class BoardController extends ChangeNotifier {
   final ViewerLinkFactory _createLink;
   final ScreenAwake _screenAwake;
   final BackgroundKeeper _background;
+  final BoardAlerts _alerts;
   final BoardSession _session = BoardSession();
   final FocusControl _focus = FocusControl();
   final BoardRecorders _recorders = BoardRecorders();
@@ -65,7 +65,10 @@ class BoardController extends ChangeNotifier {
   /// 「需要配對碼」的開關與檢查（規則在 core 的 `pairing.dart`）。
   final PairingGate _pairing = PairingGate();
   final String Function() _newPairingCode;
-  final Stopwatch _pairingClock = Stopwatch()..start();
+
+  /// 從一個固定起點算起的經過時間，給需要時間的規則用。
+  late final Duration Function() _elapsed;
+  final Stopwatch _clock = Stopwatch()..start();
   final _notices = StreamController<String>.broadcast();
   final Map<String, ViewerLink> _links = {};
   Timer? _tapHoldTimer;
@@ -107,6 +110,9 @@ class BoardController extends ChangeNotifier {
   /// 處理「加入」要開鏡頭、建連線，中間會等好幾次。不排隊的話，等待的空檔裡
   /// 另一個鄉民端加入會讓鏡頭開兩次；同一個鄉民端這時斷線，它的連線會一直留著、
   /// 鏡頭也關不掉。
+  ///
+  /// 排隊的事不能等對方：任何一位鄉民端都可能連著卻不回應，等它的話後面的
+  /// 「不給看了」「撤銷註冊」就輪不到了。所以結束一位鄉民端一律用 [_sayBye]。
   Future<void> _queue = Future.value();
 
   Future<void> _serial(Future<void> Function() job) {
@@ -115,6 +121,34 @@ class BoardController extends ChangeNotifier {
     _queue = done.catchError((Object e) => debugPrint('看板端處理失敗：$e'));
     return _queue;
   }
+
+  /// 每位鄉民端有幾則訊息還在排隊。
+  final Map<String, int> _waiting = {};
+
+  /// 每位鄉民端最近要求過幾次重建視訊。
+  final Map<String, RateLimit> _restarts = {};
+
+  /// 按了「不給看了」或「撤銷註冊」、還沒輪到做的有幾次，以及要告訴鄉民端的原因。
+  /// 這段期間不再替任何人開鏡頭、建連線，反正馬上就要結束了。
+  int _stopping = 0;
+  ByeReason _stopReason = ByeReason.boardStopped;
+
+  /// 按了「請出去」、還沒輪到做的鄉民端。
+  final Set<String> _leaving = {};
+
+  /// 鏡頭剛才關不掉。這時候不能顯示「等候中」。
+  bool _cameraStuck = false;
+
+  /// 使用者同意的是哪個網路，以及手機還在不在那裡。
+  final NetworkWatch _network = NetworkWatch();
+  late final LanAddressLister _listAddresses;
+
+  /// 手機不在（或不只在）使用者同意過的網路上：先不收新的鄉民端。
+  bool _networkHeld = false;
+
+  /// 這麼久沒有人看就自動撤銷註冊。
+  final Duration _idleLimit;
+  Timer? _idleTimer;
 
   /// 正在進行中的對焦操作數量。這段時間雙指縮放先不動鏡頭（見 [pinchUpdated]）。
   int _focusing = 0;
@@ -132,7 +166,13 @@ class BoardController extends ChangeNotifier {
   late final StreamSubscription<ViewerMessage> _messages;
   late final StreamSubscription<String> _disconnections;
 
-  BoardState get state => _session.state;
+  /// 「等候中」代表真的沒有在給任何人看：視訊連線都斷了、鏡頭也關了才算。
+  BoardState get state {
+    final listed = _session.state;
+    return listed == BoardState.waiting && _cameraStuck
+        ? BoardState.showing
+        : listed;
+  }
 
   /// 註冊時取的名字；沒註冊時是 null。
   String? get boardName => _session.name;
@@ -145,6 +185,11 @@ class BoardController extends ChangeNotifier {
     for (final entry in _recorders.names.entries)
       if (_links.containsKey(entry.key)) (id: entry.key, name: entry.value),
   ];
+
+  /// 這位鄉民端的位址的最後一段，例如 `.23`；不知道時是空字串。名單上放在名稱後面，
+  /// 因為名稱是對方自己取的，看起來一樣的不一定是同一個人。
+  String addressTailOf(String viewerId) =>
+      addressTail(_addresses[viewerId] ?? '');
 
   /// 看板端自己看的鏡頭預覽。
   CameraSource get camera => _camera;
@@ -160,7 +205,20 @@ class BoardController extends ChangeNotifier {
   final Duration _addressRefreshEvery;
   Timer? _addressTimer;
 
-  /// 上一次操作失敗的原因，可以直接顯示。沒有失敗時是 null。
+  /// 手機連到使用者還沒同意過的網路了，要問他要不要在這裡繼續給人看
+  /// （[continueHere]）。回答之前不收新的鄉民端。
+  bool get askingNetwork => _networkHeld && _address != null;
+
+  /// App 現在在不在畫面上。不在的時候，有人來看、自動撤銷註冊都要用通知說。
+  set foreground(bool on) {
+    if (on == _foreground) return;
+    _foreground = on;
+    if (on) _tell(_alerts.clearViewers());
+  }
+
+  bool _foreground = true;
+
+  /// 上一次操作失敗、或自動撤銷註冊的原因，可以直接顯示。沒有時是 null。
   String? get error => _error;
   String? _error;
 
@@ -228,6 +286,8 @@ class BoardController extends ChangeNotifier {
       } catch (_) {
         throw const _RegisterFailure('需要相機權限才能註冊');
       }
+      // 註冊同意的是「現在這個網路」，要在開始接受連線之前記下來。
+      _network.agree(await _listAddresses());
       final port = await _server.start(boardName: _session.name!);
       _port = port;
       await _advertiser.start(name: _session.name!, port: port);
@@ -249,6 +309,7 @@ class BoardController extends ChangeNotifier {
           (_) => refreshAddress(),
         );
       }
+      _startIdleTimer();
       debugPrint('註冊成功：${_session.name}，位址 $_address');
     } on _RegisterFailure catch (e) {
       await _tearDown(ByeReason.boardUnregistered);
@@ -273,27 +334,83 @@ class BoardController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 沒有人按，自己撤銷註冊。原因會顯示在畫面上；App 不在畫面上時另外用通知說。
+  Future<void> _autoUnregister(String why) async {
+    if (_busy || state == BoardState.unregistered) return;
+    debugPrint('自動撤銷註冊：$why');
+    await unregister();
+    _error = why;
+    notifyListeners();
+    if (!_foreground) _tell(_alerts.autoUnregistered(why));
+  }
+
+  /// 開始（重新）算多久沒有人看。
+  void _startIdleTimer() {
+    _idleTimer?.cancel();
+    if (_idleLimit <= Duration.zero) return;
+    _idleTimer = Timer(
+      _idleLimit,
+      () => _autoUnregister('超過 ${_idleLimit.inHours} 小時沒有人看，已經自動撤銷註冊'),
+    );
+  }
+
+  /// 通知是附帶的，發不出去不能影響正事。
+  void _tell(Future<void> alert) =>
+      unawaited(alert.catchError((Object e) => debugPrint('通知發不出去：$e')));
+
   /// 「不給看了」：所有鄉民端結束觀看，看板仍留在清單上等候。
-  Future<void> stopShowing() => _serial(() async {
+  Future<void> stopShowing() => _cutThen(ByeReason.boardStopped, () async {
     if (state != BoardState.showing) return;
     await _endAllViewers(ByeReason.boardStopped);
-    notifyListeners();
+    if (state == BoardState.waiting) _startIdleTimer();
   });
+
+  /// 按下的當下，不排隊就先讓鏡頭的畫面停止送出，再排隊做 [job] 收尾。
+  /// 前面排著的事（開鏡頭、建連線）可能要等好幾秒，畫面不能跟著多送那幾秒。
+  Future<void> _cutThen(ByeReason reason, Future<void> Function() job) {
+    _stopping++;
+    _stopReason = reason;
+    _camera.stopSending();
+    return _serial(() async {
+      try {
+        await job();
+      } finally {
+        _stopping--;
+        notifyListeners();
+      }
+    });
+  }
 
   /// 「請出去」：只結束這一個鄉民端，其他人照常看。這次註冊期間從同一個位址
   /// 再來加入都不收（規則在 core 的 [BoardSession.removeViewer]）。
-  Future<void> removeViewer(String viewerId) => _serial(() async {
+  ///
+  /// 有要求配對碼時同時換一組新的：他知道原本那一組，換個位址就能再進來。
+  /// 正在看的人不受影響，換連線接回靠的是觀看代號。
+  Future<void> removeViewer(String viewerId) {
+    // 跟 [_cutThen] 一樣，按下的當下就先不送給他。其他人共用同一個鏡頭畫面，
+    // 所以只停他的那一條連線。
+    _links[viewerId]?.stopSending();
+    _leaving.add(viewerId);
+    return _serial(() async {
+      try {
+        await _removeNow(viewerId);
+      } finally {
+        _leaving.remove(viewerId);
+      }
+    });
+  }
+
+  Future<void> _removeNow(String viewerId) async {
     if (!_links.containsKey(viewerId)) return;
     // 連線還在就用現在的位址（換連線接回過的話位址可能變了），斷著就用加入時記的。
     final now = _server.addressOf(viewerId);
     final address = now.isNotEmpty ? now : (_addresses[viewerId] ?? '');
-    if (!_session.removeViewer(viewerId, address: address)) return;
     debugPrint(
       '把鄉民端 $viewerId 請出去${address.isEmpty ? '（不知道它的位址，沒辦法擋它再來）' : ''}',
     );
-    await _server.dismiss(viewerId, ByeReason.removed);
-    await _viewerGone(viewerId);
-  });
+    if (_pairing.on) _pairing.turnOn(_newPairingCode());
+    await _viewerGone(viewerId, tell: ByeReason.removed, removedFrom: address);
+  }
 
   /// 重新找一次手機在區域網路上的位址。註冊之後換了 Wi-Fi 或開關熱點，
   /// 位址會變，畫面上顯示的要跟著變，鄉民端才有辦法手動輸入。
@@ -301,11 +418,40 @@ class BoardController extends ChangeNotifier {
     final port = _port;
     if (port == null || state == BoardState.unregistered) return;
     final host = await _findAddress();
+    final addresses = await _listAddresses();
     if (_port != port) return;
     final next = host == null ? null : '$host:$port';
-    if (next == _address) return;
+    final held = _checkNetwork(addresses);
+    if (next == _address && held == _networkHeld) return;
+    if (held != _networkHeld) {
+      debugPrint(held ? '手機不在註冊時的網路上了，先不收新的鄉民端' : '手機在同意過的網路上');
+    }
     _address = next;
+    _networkHeld = held;
     notifyListeners();
+  }
+
+  /// 手機現在在 [addresses]。回傳要不要先不收新的鄉民端。
+  ///
+  /// 註冊同意的是「那個網路上的人」可以看。手機之後連到別的地方時，忘了撤銷註冊的話，
+  /// 那裡的人不該就這樣看得到：App 在畫面上就問使用者（[askingNetwork]），
+  /// 不在畫面上、離開了一段時間就自動撤銷註冊。
+  bool _checkNetwork(List<String> addresses) {
+    // 註冊時還沒連任何網路，畫面上請使用者去連：這就是他要用的那一個。
+    if (_network.agreedToNone && addresses.isNotEmpty && _foreground) {
+      _network.agree(addresses);
+    }
+    final place = _network.look(addresses, _elapsed());
+    if (!_foreground && _network.awayTooLong) {
+      unawaited(_autoUnregister('手機離開了註冊時的網路，已經自動撤銷註冊'));
+    }
+    return place != NetworkPlace.agreed;
+  }
+
+  /// 使用者同意在手機現在連的網路上繼續給人看。
+  Future<void> continueHere() async {
+    _network.agree(await _listAddresses());
+    await refreshAddress();
   }
 
   /// 回到前景時，有人在看的話確認鏡頭還活著。App 在背景時系統可能把鏡頭收走，
@@ -568,6 +714,63 @@ class BoardController extends ChangeNotifier {
     }
   }
 
+  /// 收到鄉民端的一則訊息：除了要馬上回的，都排隊處理。
+  void _received(ViewerMessage incoming) {
+    final (:viewerId, :message) = incoming;
+    // 「你還在嗎」要馬上回，不排隊：排在一個正在開鏡頭的加入後面，
+    // 鄉民端等不到回應會以為連線卡住了。
+    if (message is PingMessage) {
+      _server.send(viewerId, PongMessage(message.n));
+      return;
+    }
+    // 重建視訊要確認鏡頭、建一條新的連線，不能要幾次就做幾次。
+    if (message is VideoRestartMessage && _links.containsKey(viewerId)) {
+      final limit = _restarts[viewerId] ??= RateLimit(
+        max: maxVideoRestarts,
+        within: videoRestartWindow,
+      );
+      if (!limit.allow(_elapsed())) {
+        debugPrint('鄉民端 $viewerId 太常要求重建視訊，這次不理它');
+        return;
+      }
+    }
+    final waiting = (_waiting[viewerId] ?? 0) + 1;
+    if (waiting > maxQueuedMessages) {
+      debugPrint('鄉民端 $viewerId 排隊的訊息太多，結束它');
+      _links[viewerId]?.stopSending();
+      _leaving.add(viewerId);
+      _sayBye(viewerId, ByeReason.boardStopped);
+      _serial(() async {
+        await _viewerGone(viewerId);
+        _leaving.remove(viewerId);
+      });
+      return;
+    }
+    _waiting[viewerId] = waiting;
+    _serial(() async {
+      try {
+        await _onMessage(incoming);
+      } finally {
+        final left = _waiting[viewerId]! - 1;
+        if (left > 0) {
+          _waiting[viewerId] = left;
+        } else {
+          _waiting.remove(viewerId);
+        }
+      }
+    });
+  }
+
+  /// 告訴鄉民端結束了、為什麼，並關掉它的連線。不等它：對方不收資料、不回應時，
+  /// 訊息伺服器自己會在期限內切斷（見 [SignalServer.dismiss]）。
+  ///
+  /// 正在看的要先關掉它的視訊連線（[_viewerGone]）再告訴它。
+  void _sayBye(String viewerId, ByeReason reason) => unawaited(
+    _server
+        .dismiss(viewerId, reason)
+        .catchError((Object e) => debugPrint('結束鄉民端 $viewerId 時出錯：$e')),
+  );
+
   Future<void> _onMessage(ViewerMessage incoming) async {
     final (:viewerId, :message) = incoming;
     switch (message) {
@@ -619,9 +822,15 @@ class BoardController extends ChangeNotifier {
       return;
     }
     if (!join.isCompatible) {
-      await _server.dismiss(viewerId, ByeReason.versionMismatch);
+      _sayBye(viewerId, ByeReason.versionMismatch);
       return;
     }
+    if (_stopping > 0) {
+      _sayBye(viewerId, _stopReason);
+      return;
+    }
+    // 手機可能剛換了網路，還沒到定時檢查的時候。
+    await refreshAddress();
     // 訊息是排隊處理的，輪到這則加入時對方可能已經斷線（等太久自己放棄了）。
     // 這時不替它開鏡頭、建連線。也因為連線不在就問不到位址：不擋在這裡的話，
     // 被請出去的位址可以「送出加入就斷線」躲過下面的檢查，拿到一個觀看代號，
@@ -630,22 +839,32 @@ class BoardController extends ChangeNotifier {
       debugPrint('鄉民端 $viewerId 的加入輪到時連線已經不在，不處理');
       return;
     }
+    if (_networkHeld) {
+      debugPrint('手機不在註冊時的網路上，不收鄉民端 $viewerId');
+      _sayBye(viewerId, ByeReason.boardStopped);
+      return;
+    }
     // 這次註冊期間被請出去過的位址不收。放在配對碼之前：不讓它拿來試配對碼。
     final address = _server.addressOf(viewerId);
     if (_session.isRemoved(address)) {
       debugPrint('鄉民端 $viewerId 的位址被請出去過，不收');
-      await _server.dismiss(viewerId, ByeReason.removed);
+      _sayBye(viewerId, ByeReason.removed);
       return;
     }
     // 有要求配對碼時，帶對了才往下做（才開鏡頭、才建連線）。
-    final pairing = _pairing.check(join.code, _pairingClock.elapsed);
+    final pairing = _pairing.check(join.code, _elapsed());
     if (pairing != PairingResult.ok) {
       debugPrint('鄉民端 $viewerId 的配對碼沒過：${pairing.name}');
-      await _server.dismiss(viewerId, switch (pairing) {
+      _sayBye(viewerId, switch (pairing) {
         PairingResult.missing => ByeReason.pairingRequired,
         PairingResult.locked => ByeReason.pairingLocked,
         _ => ByeReason.pairingWrong,
       });
+      return;
+    }
+    if (!_server.startWatching(viewerId)) {
+      debugPrint('看的人已經滿了，不收鄉民端 $viewerId');
+      _sayBye(viewerId, ByeReason.boardStopped);
       return;
     }
     try {
@@ -657,8 +876,7 @@ class BoardController extends ChangeNotifier {
       } catch (e) {
         debugPrint('鄉民端 $viewerId 加入時鏡頭開不了：$e');
         // 多半是註冊之後相機權限被收回。照實告訴它，不要說成「不給看了」。
-        await _server.dismiss(viewerId, ByeReason.cameraUnavailable);
-        await _viewerGone(viewerId);
+        await _viewerGone(viewerId, tell: ByeReason.cameraUnavailable);
         return;
       }
       // 鏡頭剛開：把對焦套回這次註冊期間的狀態（開關、鎖住的距離）。
@@ -670,13 +888,16 @@ class BoardController extends ChangeNotifier {
       _addresses[viewerId] = address;
       if (join.session.isNotEmpty) _sessions[join.session] = viewerId;
       _session.viewerJoined(viewerId);
+      _idleTimer?.cancel();
       notifyListeners();
+      if (!_foreground) {
+        _tell(_alerts.viewerJoined(_recorders.nameOf(viewerId) ?? join.name));
+      }
       await _offer(viewerId, link);
     } catch (e) {
       debugPrint('鄉民端 $viewerId 加入失敗：$e');
       // 鏡頭開不了或連線建不起來：只結束這一個鄉民端，其他人不受影響。
-      await _server.dismiss(viewerId, ByeReason.boardStopped);
-      await _viewerGone(viewerId);
+      await _viewerGone(viewerId, tell: ByeReason.boardStopped);
     }
   }
 
@@ -704,6 +925,8 @@ class BoardController extends ChangeNotifier {
   Future<void> _restartVideo(String viewerId) async {
     final old = _links[viewerId];
     if (old == null) return;
+    // 馬上就要結束了，不要再替它建一條新的。
+    if (_stopping > 0 || _leaving.contains(viewerId)) return;
     debugPrint('鄉民端 $viewerId 要求重建視訊連線');
     try {
       // 畫面停住也可能是鏡頭自己壞了（相機服務出錯、被系統收走）。那樣的話
@@ -713,19 +936,22 @@ class BoardController extends ChangeNotifier {
       _videoTimers.remove(viewerId)?.cancel();
       // 先換上新的再關舊的：舊的關掉時會回報「斷了」，那時它已經不是現役的那一條。
       _links[viewerId] = link;
-      await old.close();
+      await _closeLink(old);
       await _offer(viewerId, link);
     } catch (e) {
       debugPrint('鄉民端 $viewerId 的視訊連線重建失敗：$e');
-      await _server.dismiss(viewerId, ByeReason.boardStopped);
-      await _viewerGone(viewerId);
+      await _viewerGone(viewerId, tell: ByeReason.boardStopped);
     }
   }
 
   /// 鄉民端在一條新的連線（目前叫 [socketId]）上說：我是那一次觀看，接回來。
   Future<void> _viewerResumed(String socketId, ResumeMessage resume) async {
     if (!resume.isCompatible) {
-      await _server.dismiss(socketId, ByeReason.versionMismatch);
+      _sayBye(socketId, ByeReason.versionMismatch);
+      return;
+    }
+    if (_stopping > 0) {
+      _sayBye(socketId, _stopReason);
       return;
     }
     final viewerId = _sessions[resume.session];
@@ -735,10 +961,7 @@ class BoardController extends ChangeNotifier {
       // 被請出去時那則通知可能沒送到（它的連線正卡著），這時它會來接回：
       // 照實告訴它是被請出去的，不要說成「不給看了」。
       final removed = _session.isRemoved(_server.addressOf(socketId));
-      await _server.dismiss(
-        socketId,
-        removed ? ByeReason.removed : ByeReason.boardStopped,
-      );
+      _sayBye(socketId, removed ? ByeReason.removed : ByeReason.boardStopped);
       return;
     }
     if (socketId == viewerId) return;
@@ -746,8 +969,7 @@ class BoardController extends ChangeNotifier {
       // 這條連線自己已經是一位鄉民端了，不能再變成另一位：變過去之後，它原本
       // 那一筆就沒有人會清，鏡頭關不掉、人數也永遠多一個。正常的鄉民端不會這樣做。
       debugPrint('連線 $socketId 已經在看了，卻要接回 $viewerId 的觀看');
-      await _server.dismiss(socketId, ByeReason.boardStopped);
-      await _viewerGone(socketId);
+      await _viewerGone(socketId, tell: ByeReason.boardStopped);
       return;
     }
     debugPrint('鄉民端 $viewerId 換了一條新的連線接回來');
@@ -840,39 +1062,57 @@ class BoardController extends ChangeNotifier {
   Future<void> _viewerLost(String viewerId, ViewerLink link) async {
     // 排隊等到現在，這個鄉民端可能已經離開，甚至換了一條新的連線。
     if (!identical(_links[viewerId], link)) return;
-    await _server.dismiss(viewerId, ByeReason.boardStopped);
-    await _viewerGone(viewerId);
+    await _viewerGone(viewerId, tell: ByeReason.boardStopped);
   }
 
   /// 一個鄉民端離開了。最後一個離開時關閉鏡頭、回到等候中。
   ///
+  /// 有給 [tell] 的話是我們要結束它：先把它的視訊連線關掉，之後才告訴它原因。
+  /// 反過來的話，它不收訊息就能讓畫面一直送下去。
+  ///
+  /// 是被「請出去」的話，[removedFrom] 是他的位址（不知道時是空字串），之後不再收。
+  ///
   /// 重建視訊連線不會走到這裡（那位鄉民端一直都在，只是換一條連線），
   /// 所以不會因為重建而把鏡頭關掉。
-  Future<void> _viewerGone(String viewerId) async {
+  Future<void> _viewerGone(
+    String viewerId, {
+    ByeReason? tell,
+    String? removedFrom,
+  }) async {
     _answerTimers.remove(viewerId)?.cancel();
     _graceTimers.remove(viewerId)?.cancel();
     _videoTimers.remove(viewerId)?.cancel();
     _cancelGiveUps(viewerId);
     _sessions.removeWhere((_, id) => id == viewerId);
     _addresses.remove(viewerId);
+    _restarts.remove(viewerId);
     _dropShotTraces(viewerId);
-    final link = _links.remove(viewerId);
     _recorders.left(viewerId);
-    _session.viewerLeft(viewerId);
-    await link?.close();
-    if (_links.isEmpty) await _closeCamera();
-    notifyListeners();
+    final link = _links.remove(viewerId);
+    try {
+      if (link != null) await _closeLink(link);
+      if (_links.isEmpty) await _closeCamera();
+    } finally {
+      final wasWatching = _session.viewerCount > 0;
+      if (removedFrom == null) {
+        _session.viewerLeft(viewerId);
+      } else {
+        _session.removeViewer(viewerId, address: removedFrom);
+      }
+      if (tell != null) _sayBye(viewerId, tell);
+      if (wasWatching && _links.isEmpty) _everyoneGone();
+      notifyListeners();
+    }
   }
 
+  /// 結束所有鄉民端：先關掉視訊連線和鏡頭（這些都不需要對方配合），再告訴它們原因。
   Future<void> _endAllViewers(ByeReason reason) async {
-    for (final viewerId in _session.stopShowing()) {
-      await _server.dismiss(viewerId, reason);
-    }
     final links = _links.values.toList();
     _links.clear();
     _recorders.clear();
     _sessions.clear();
     _addresses.clear();
+    _restarts.clear();
     _cancelGiveUps();
     _dropShotTraces();
     for (final timer in [
@@ -885,19 +1125,47 @@ class BoardController extends ChangeNotifier {
     _answerTimers.clear();
     _graceTimers.clear();
     _videoTimers.clear();
-    for (final link in links) {
-      await link.close();
+    try {
+      await Future.wait(links.map(_closeLink));
+      await _closeCamera();
+    } finally {
+      for (final viewerId in _session.stopShowing()) {
+        _sayBye(viewerId, reason);
+      }
+      _tell(_alerts.clearViewers());
     }
-    await _closeCamera();
   }
+
+  /// 最後一位鄉民端也走了，看板還註冊著。
+  void _everyoneGone() {
+    _tell(_alerts.clearViewers());
+    if (_session.state == BoardState.waiting) _startIdleTimer();
+  }
+
+  /// 關掉一條視訊連線。出錯或關不掉都不能擋著後面的（關鏡頭、結束其他人）。
+  Future<void> _closeLink(ViewerLink link) async {
+    try {
+      await link.close().timeout(_linkCloseTimeout);
+    } catch (e) {
+      debugPrint('視訊連線關不掉：$e');
+    }
+  }
+
+  static const _linkCloseTimeout = Duration(seconds: 1);
 
   Future<void> _closeCamera() async {
     _tapHoldTimer?.cancel();
-    await _camera.close();
+    try {
+      await _camera.close();
+      _cameraStuck = false;
+    } catch (e) {
+      _cameraStuck = true;
+      rethrow;
+    }
     _zoom = minZoom;
   }
 
-  Future<void> _tearDown(ByeReason reason) => _serial(() async {
+  Future<void> _tearDown(ByeReason reason) => _cutThen(reason, () async {
     // 每一項都要停，其中一項出錯不能讓其他的留著。
     for (final step in <Future<void> Function()>[
       () => _endAllViewers(reason),
@@ -912,9 +1180,11 @@ class BoardController extends ChangeNotifier {
     }
     _addressTimer?.cancel();
     _addressTimer = null;
+    _idleTimer?.cancel();
     _session.unregister();
     _address = null;
     _port = null;
+    _networkHeld = false;
     debugPrint('已撤銷註冊（或註冊沒成功）');
   });
 
@@ -922,6 +1192,7 @@ class BoardController extends ChangeNotifier {
   void dispose() {
     _tapHoldTimer?.cancel();
     _addressTimer?.cancel();
+    _idleTimer?.cancel();
     for (final timer in [
       ..._answerTimers.values,
       ..._graceTimers.values,
@@ -934,6 +1205,7 @@ class BoardController extends ChangeNotifier {
       trace.warning.cancel();
     }
     _advertiser.onProblem = null;
+    _alerts.onStopShowing = null;
     _notices.close();
     _messages.cancel();
     _disconnections.cancel();

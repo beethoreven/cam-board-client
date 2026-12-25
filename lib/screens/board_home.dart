@@ -37,6 +37,10 @@ class _BoardHomeState extends State<BoardHome> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     debugPrint('看板端的 App 狀態：${state.name}');
+    // inactive 是還看得到、只是暫時不能操作（例如拉下通知列去切換 Wi-Fi）。
+    widget.controller.foreground =
+        state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
     if (state == AppLifecycleState.resumed) {
       widget.controller.refreshAddress();
       widget.controller.ensureCameraAlive();
@@ -62,7 +66,17 @@ class _BoardHomeState extends State<BoardHome> with WidgetsBindingObserver {
             listenable: controller,
             builder: (context, _) => switch (controller.state) {
               BoardState.unregistered => _RegisterForm(controller: controller),
+              BoardState.waiting when controller.askingNetwork =>
+                _NetworkQuestion(controller: controller),
               BoardState.waiting => _Registered(controller: controller),
+              // 原本網路上的人還在看，只是手機多連了一個網路：不打斷他們。
+              BoardState.showing when controller.askingNetwork => Column(
+                children: [
+                  _NetworkQuestion(controller: controller),
+                  const SizedBox(height: 12),
+                  Expanded(child: _Showing(controller: controller)),
+                ],
+              ),
               BoardState.showing => _Showing(controller: controller),
             },
           ),
@@ -177,6 +191,45 @@ class _Registered extends StatelessWidget {
   }
 }
 
+/// 註冊之後手機連到別的網路了：問使用者要不要在這裡繼續給人看。
+class _NetworkQuestion extends StatelessWidget {
+  const _NetworkQuestion({required this.controller});
+
+  final BoardController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          '手機連到別的網路了，先不讓新的鄉民端加入。要讓這個網路上的人看嗎？',
+          textAlign: TextAlign.center,
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton(
+                onPressed: controller.busy ? null : controller.unregister,
+                child: const Text('撤銷註冊'),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: FilledButton(
+                onPressed: controller.busy ? null : controller.continueHere,
+                child: const Text('繼續'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
 /// 「需要配對碼」開關；開著時把配對碼顯示出來，鄉民端要照著輸入。
 class _Pairing extends StatelessWidget {
   const _Pairing({required this.controller});
@@ -239,7 +292,23 @@ class _Showing extends StatelessWidget {
                   key: ValueKey('viewer-${viewer.id}'),
                   children: [
                     Expanded(
-                      child: Text(viewer.name, overflow: TextOverflow.ellipsis),
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              viewer.name,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          // 名稱是對方自己取的，看起來一樣的不一定是同一個人，
+                          // 加上位址的最後一段才分得出要請誰出去。
+                          Text(
+                            controller.addressTailOf(viewer.id),
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
                     ),
                     TextButton(
                       onPressed: () => controller.removeViewer(viewer.id),

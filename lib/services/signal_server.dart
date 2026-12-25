@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:cam_board_core/cam_board_core.dart';
+import 'package:flutter/foundation.dart';
 
 import 'guarded_socket.dart';
+import 'lan_address_finder.dart';
+import 'limited_door.dart';
 import 'tls_identity.dart';
 
 /// 某個鄉民端送來的一則訊息。
@@ -28,7 +30,14 @@ abstract interface class SignalServer {
   void sendBytes(String viewerId, Uint8List bytes);
 
   /// 告訴某個鄉民端結束了，並關掉它的連線。
+  ///
+  /// 對方不收資料時也會在 [closeGrace] 之內切斷。呼叫之後這個鄉民端就不算連著了，
+  /// 不用等回傳的 Future；它只代表連線真的斷掉的那一刻。
   Future<void> dismiss(String viewerId, ByeReason reason);
+
+  /// 這個鄉民端開始觀看了。在這之前它只能待一下子（[joinTimeout]），
+  /// 名額也跟正在看的人分開算。看的人已經滿了時回傳 false。
+  bool startWatching(String viewerId);
 
   /// 鄉民端原本那條連線卡住了，它開了一條新的（目前叫 [from]）要接回來：
   /// 之後 [viewerId] 的訊息都走這條新連線。舊的那條直接關掉，
@@ -51,36 +60,33 @@ abstract interface class SignalServer {
 /// 用 WebSocket 實作。
 ///
 /// 伺服器開在區域網路上，誰都連得到，所以進門前先擋幾種不該出現的連線：
-/// 從網頁發出的（瀏覽器會帶 `Origin`，鄉民端不會）、不是從區域網路來的、
-/// 超過 [maxViewers] 的、
-/// 以及同一個位址超過 [maxPerAddress] 的。連上之後一直不說話的、送來超大訊息的也會被關掉。
+/// 不是從區域網路來的、從網頁發出的（瀏覽器會帶 `Origin`，鄉民端不會）。
+/// 連線數、每一步最多多久、訊息的大小和速度也都有上限（數值與規則在 core 的
+/// `connection_limits.dart`），任何一條連線不收資料、不說話，都不能讓其他的
+/// 連線或看板端的按鈕等它。
 class WebSocketSignalServer implements SignalServer {
   WebSocketSignalServer({
     this.preferredPort = defaultBoardPort,
-    this.maxViewers = 16,
-    this.maxPerAddress = 4,
-    this.silenceTimeout = const Duration(seconds: 10),
-    this.lanAddresses = _lanAddresses,
+    int maxViewers = 16,
+    int maxWaiting = 16,
+    int maxPerAddress = 4,
+    this.handshakeWithin = handshakeTimeout,
+    this.joinWithin = joinTimeout,
+    this.sendStallAfter = sendStallTimeout,
+    this.lanAddresses = listLanAddresses,
     this.newContext = newServerContext,
-  });
+  }) : _slots = ConnectionSlots(
+         maxWatching: maxViewers,
+         maxWaiting: maxWaiting,
+         maxPerAddress: maxPerAddress,
+       );
 
   /// 產生這一次註冊要用的加密設定（臨時金鑰與自簽憑證）。
   final ServerContextFactory newContext;
 
   /// 這支手機現在在區域網路（Wi-Fi、熱點）上的位址，用來判斷連進來的對方
   /// 是不是從同一類網路來的（規則在 core 的 [isLanPeer]）。
-  final Future<List<String>> Function() lanAddresses;
-
-  static Future<List<String>> _lanAddresses() async {
-    final interfaces = await NetworkInterface.list(
-      type: InternetAddressType.IPv4,
-    );
-    return lanAddressesOf([
-      for (final interface in interfaces)
-        for (final address in interface.addresses)
-          (interfaceName: interface.name, address: address.address),
-    ]);
-  }
+  final LanAddressLister lanAddresses;
 
   /// 一則文字訊息最多多長。最大的是連線資訊，通常幾千個字。
   static const maxMessageLength = 64 * 1024;
@@ -95,26 +101,23 @@ class WebSocketSignalServer implements SignalServer {
   /// 優先使用的埠。被佔用時改由系統挑一個空的。
   final int preferredPort;
 
-  /// 同時最多幾條連線（包含只是來確認看板名稱的）。
-  final int maxViewers;
+  /// 從連進來到升級成 WebSocket 最多多久。
+  final Duration handshakeWithin;
 
-  /// 同一個位址同時最多幾條連線。
-  ///
-  /// 沒有這一條的話，同一個網路上的一台裝置開滿 [maxViewers] 條連線、
-  /// 每條都定時說一句話，別人就全部連不進來。一個正常的鄉民端同時最多用到三條：
-  /// 觀看的那一條、卡住時換的新連線（舊的還沒關掉的那一下）、
-  /// 以及重新確認看板名稱的短連線。
-  final int maxPerAddress;
+  /// 升級之後多久還沒開始觀看就關掉。
+  final Duration joinWithin;
 
-  /// 每個位址現在佔了幾條連線，從決定收它的那一刻算到連線真的關掉為止
-  /// （包含還在交握的）。用 [_peers] 來數的話，交握到一半的不算，
-  /// 同時湧進來的連線會一起通過檢查。
-  final Map<String, int> _inUse = {};
+  /// 有東西要送、對方卻多久都不收就切斷。
+  final Duration sendStallAfter;
 
-  /// 連上之後這麼久都沒送過一則看得懂的訊息，就關掉。
-  final Duration silenceTimeout;
+  /// 誰佔著名額。從連進來的那一刻算到連線真的斷掉，交握中的也算。
+  final ConnectionSlots<_Peer> _slots;
 
+  LimitedDoor? _door;
   HttpServer? _server;
+
+  /// 還在交握、還沒收到完整要求的連線，用對方的位址和埠認。
+  final Map<String, _Peer> _arriving = {};
 
   /// 每個鄉民端目前用的那條連線。
   final Map<String, _Peer> _peers = {};
@@ -131,10 +134,41 @@ class WebSocketSignalServer implements SignalServer {
   @override
   Future<int> start({required String boardName}) async {
     await stop();
-    final server = await _bind();
+    final door = await _bind();
+    final server = HttpServer.listenOn(door);
+    _door = door;
     _server = server;
-    server.listen((request) => _accept(server, request, boardName));
-    return server.port;
+    server.listen(
+      (request) => _accept(server, request, boardName),
+      onError: (Object e) => debugPrint('伺服器出錯：$e'),
+    );
+    return door.port;
+  }
+
+  static String _key(String address, int port) => '$address:$port';
+
+  /// 有人連進來了，還沒交握。回傳收不收。
+  bool _arrived(Arrival arrival) {
+    // 不是區域網路來的連交握都不做。更細的檢查要等一下，放在 [_fromOurLan]。
+    if (!isLanPeer(arrival.address)) return false;
+    final peer = _Peer(arrival);
+    final (:accepted, :evicted) = _slots.arrived(peer, arrival.address);
+    if (!accepted) {
+      debugPrint('${arrival.address} 的連線太多，不收');
+      return false;
+    }
+    if (evicted != null) {
+      debugPrint('連線滿了，請走最早來、還沒開始看的那一條（${evicted.address}）');
+      _cut(evicted);
+    }
+    final key = _key(arrival.address, arrival.port);
+    _arriving[key] = peer;
+    peer.deadline = Timer(handshakeWithin, () => _cut(peer));
+    arrival.closed.then((_) {
+      if (identical(_arriving[key], peer)) _arriving.remove(key);
+      _cut(peer);
+    });
+    return true;
   }
 
   Future<void> _accept(
@@ -142,94 +176,69 @@ class WebSocketSignalServer implements SignalServer {
     HttpRequest request,
     String boardName,
   ) async {
-    // 已經替這條連線佔了名額的位址；交握沒成功時要還回去。
-    String? held;
+    final from = request.connectionInfo;
+    final peer = from == null
+        ? null
+        : _arriving.remove(_key(from.remoteAddress.address, from.remotePort));
     try {
-      var refusal = _refusal(request);
-      if (refusal == null && !await _fromOurLan(request)) {
+      var refusal = peer == null ? HttpStatus.badRequest : _refusal(request);
+      if (refusal == null && !await _fromOurLan(peer!.address)) {
         refusal = HttpStatus.forbidden;
       }
-      // 名額在所有要等的檢查都做完之後才看，看完馬上佔住，中間不能再等任何東西。
-      final address = request.connectionInfo?.remoteAddress.address ?? '';
-      refusal ??= _noRoom(address);
       if (refusal != null) {
-        request.response.statusCode = refusal;
+        // 回覆完就斷線，不留著等下一個要求。
+        request.response
+          ..statusCode = refusal
+          ..persistentConnection = false;
         await request.response.close();
         return;
       }
-      _inUse[address] = (_inUse[address] ?? 0) + 1;
-      held = address;
-      // 一則訊息超過這個大小，讀到讓它超過的那個資料框的開頭就直接斷線，
-      // 不會先把內容收進記憶體；拆成很多個小資料框送也一樣（見 guarded_socket.dart）。
-      // 不擋的話，同一個網路上的人可以送一則很大的訊息把手機的記憶體吃光。
-      final socket = await upgradeGuarded(
+      final link = await upgradeGuarded(
         request,
         maxMessageBytes: maxFrameBytes,
+        stallTimeout: sendStallAfter,
+        onBroken: (why) {
+          debugPrint('切斷 ${peer!.address} 的連線（${peer.id}）：$why');
+          _cut(peer);
+        },
       );
-      // 名額跟著連線走：不管是誰關的、怎麼關的，關掉了才還。
-      held = null;
-      var freed = false;
-      void free() {
-        if (freed) return;
-        freed = true;
-        _release(address);
-      }
-
-      unawaited(socket.done.catchError((Object _) {}).whenComplete(free));
-      // 交握的這段時間看板可能已經撤銷註冊了。
-      if (!identical(_server, server)) {
-        free();
-        await socket.close();
+      peer!.link = link;
+      // 交握的這段時間看板可能已經撤銷註冊了，或這一條被請走了。
+      if (!identical(_server, server) || peer.arrival.isClosed) {
+        _cut(peer);
         return;
       }
-      socket.pingInterval = _pingInterval;
-      final peer = _Peer(socket, 'viewer-${_nextId++}', free, address);
+      peer
+        ..id = 'viewer-${_nextId++}'
+        ..deadline?.cancel()
+        ..deadline = Timer(joinWithin, () {
+          debugPrint('${peer.address} 的連線（${peer.id}）一直沒有開始看，關掉');
+          _cut(peer);
+        });
       _peers[peer.id] = peer;
-      peer.silence = Timer(silenceTimeout, () => _close(peer));
-      socket.add(HelloMessage(name: boardName).encode());
-      socket.listen(
+      link.socket.pingInterval = _pingInterval;
+      link.addText(HelloMessage(name: boardName).encode());
+      link.socket.listen(
         (raw) => _receive(peer, raw),
-        onDone: () => _dropped(peer),
-        onError: (_) => _dropped(peer),
+        onDone: () => _ended(peer),
+        onError: (_) => _ended(peer),
         cancelOnError: true,
       );
     } catch (_) {
       // 交握到一半對方就斷了之類的：這一條不算，不影響其他連線。
-      if (held != null) _release(held);
-    }
-  }
-
-  /// 還有沒有名額給 [address]。沒有時回傳要回覆的 HTTP 狀態碼。
-  int? _noRoom(String address) {
-    final total = _inUse.values.fold(0, (sum, count) => sum + count);
-    if (total >= maxViewers) return HttpStatus.serviceUnavailable;
-    if ((_inUse[address] ?? 0) >= maxPerAddress) {
-      return HttpStatus.serviceUnavailable;
-    }
-    return null;
-  }
-
-  void _release(String address) {
-    final left = (_inUse[address] ?? 0) - 1;
-    if (left > 0) {
-      _inUse[address] = left;
-    } else {
-      _inUse.remove(address);
+      if (peer != null) _cut(peer);
     }
   }
 
   /// 對方是不是從我們所在的區域網路來的。
-  Future<bool> _fromOurLan(HttpRequest request) async {
-    final remote = request.connectionInfo?.remoteAddress.address;
-    if (remote == null) return false;
-    List<String>? ours;
+  Future<bool> _fromOurLan(String remote) async {
+    List<String> ours;
     try {
       ours = await lanAddresses();
-    } catch (_) {
-      // 讀不到自己的位址時不多擋，維持「私有網段就收」。
+    } catch (e) {
+      debugPrint('讀不到自己的位址，不收區域網路的連線：$e');
+      ours = const [];
     }
-    // 自己一個區域網路位址都沒有（剛換網路的那一下）也不多擋。
-    if (ours != null && ours.isEmpty) ours = null;
     return isLanPeer(remote, localAddresses: ours);
   }
 
@@ -241,8 +250,6 @@ class WebSocketSignalServer implements SignalServer {
     // 瀏覽器裡的網頁發出的連線一定帶 Origin，鄉民端不會帶。
     // 不擋的話，使用者開著的任何網頁都能連到區域網路上的看板。
     if (request.headers.value('origin') != null) return HttpStatus.forbidden;
-    final remote = request.connectionInfo?.remoteAddress.address;
-    if (remote == null || !isLanPeer(remote)) return HttpStatus.forbidden;
     return null;
   }
 
@@ -251,7 +258,7 @@ class WebSocketSignalServer implements SignalServer {
     if (!identical(_peers[peer.id], peer)) return;
     // 鄉民端只會送文字訊息，而且都很短。其他的不是正常的鄉民端。
     if (raw is! String || raw.length > maxMessageLength) {
-      _close(peer);
+      _cut(peer);
       return;
     }
     final SignalMessage message;
@@ -261,23 +268,53 @@ class WebSocketSignalServer implements SignalServer {
       // 看不懂的訊息丟掉就好，不能讓一則壞訊息弄斷整條連線。
       return;
     }
-    peer.silence?.cancel();
     _messages.add((viewerId: peer.id, message: message));
   }
 
-  /// 由我們這邊關掉一條不正常的連線，並通報它走了。
-  void _close(_Peer peer) {
+  /// 對方那一邊結束了：它自己關掉、網路斷了，或太久沒回應。
+  void _ended(_Peer peer) {
+    if (!peer.ended.isCompleted) peer.ended.complete();
     _dropped(peer);
-    peer.socket.close(WebSocketStatus.policyViolation);
+    _close(peer);
   }
 
-  /// 連線從對方那邊斷掉。我們主動關掉的、或已經被新連線取代的，
+  /// 把這條連線從鄉民端名單上拿掉並通報。我們主動結束的、或已經被新連線取代的，
   /// 都已經不在 [_peers] 裡，不會再通報。
   void _dropped(_Peer peer) {
-    peer.silence?.cancel();
     if (!identical(_peers[peer.id], peer)) return;
     _peers.remove(peer.id);
     _disconnections.add(peer.id);
+  }
+
+  /// 照正常流程關掉一條連線：讓前面送出的東西（例如結束的原因）有機會送到。
+  /// 對方不收、不回應的話只等 [closeGrace]，之後直接切斷。
+  Future<void> _close(_Peer peer) => peer.closing ??= () async {
+    peer.deadline?.cancel();
+    final socket = peer.link?.socket;
+    if (socket != null) {
+      await Future.wait([
+        socket.close().catchError((Object _) => null),
+        peer.ended.future,
+      ]).timeout(closeGrace, onTimeout: () => const []);
+    }
+    _cut(peer);
+  }();
+
+  /// 馬上切斷一條連線、還掉它的名額，還沒送出去的都不要了。重複呼叫不會出錯。
+  void _cut(_Peer peer) {
+    peer.deadline?.cancel();
+    _dropped(peer);
+    _slots.left(peer);
+    peer.link?.destroy();
+    peer.arrival.cut();
+  }
+
+  @override
+  bool startWatching(String viewerId) {
+    final peer = _peers[viewerId];
+    if (peer == null || !_slots.joined(peer)) return false;
+    peer.deadline?.cancel();
+    return true;
   }
 
   @override
@@ -291,36 +328,38 @@ class WebSocketSignalServer implements SignalServer {
     fresh.id = viewerId;
     _peers[viewerId] = fresh;
     if (stale != null) {
-      stale.silence?.cancel();
-      // 舊的那條多半已經卡住，正常的關閉流程可能等不到對方回應，這裡不等它，
-      // 名額也現在就還：等它真的關掉的話，連續換幾次連線就會把自己擋在外面。
-      stale.free();
-      unawaited(stale.socket.close().catchError((Object _) {}));
+      // 名額現在就還，不等它真的關掉：不然連續換幾次連線就會把自己擋在外面。
+      _slots.left(stale);
+      _close(stale);
     }
+    _slots.joined(fresh);
+    fresh.deadline?.cancel();
   }
 
-  Future<HttpServer> _bind() async {
+  Future<LimitedDoor> _bind() async {
     // 連線一律加密：訊息裡有鄉民名稱、配對碼、觀看代號，後面還跟著抄錄的照片。
     final context = newContext();
+    Future<LimitedDoor> on(int port) => LimitedDoor.bind(
+      InternetAddress.anyIPv4,
+      port,
+      context,
+      onArrival: _arrived,
+    );
     try {
-      return await HttpServer.bindSecure(
-        InternetAddress.anyIPv4,
-        preferredPort,
-        context,
-      );
+      return await on(preferredPort);
     } on SocketException {
       // 埠被佔用。埠 0 代表請系統挑一個空的，實際的埠會跟著廣播出去。
-      return HttpServer.bindSecure(InternetAddress.anyIPv4, 0, context);
+      return on(0);
     }
   }
 
   @override
   void send(String viewerId, SignalMessage message) =>
-      _peers[viewerId]?.socket.add(message.encode());
+      _peers[viewerId]?.link?.addText(message.encode());
 
   @override
   void sendBytes(String viewerId, Uint8List bytes) =>
-      _peers[viewerId]?.socket.add(bytes);
+      _peers[viewerId]?.link?.addBytes(bytes);
 
   @override
   bool isConnected(String viewerId) => _peers.containsKey(viewerId);
@@ -332,37 +371,53 @@ class WebSocketSignalServer implements SignalServer {
   Future<void> dismiss(String viewerId, ByeReason reason) async {
     final peer = _peers.remove(viewerId);
     if (peer == null) return;
-    peer.silence?.cancel();
-    peer.socket.add(ByeMessage(reason).encode());
-    await peer.socket.close();
+    peer.link?.addText(ByeMessage(reason).encode());
+    await _close(peer);
   }
 
   @override
   Future<void> stop() async {
     final server = _server;
+    final door = _door;
     _server = null;
-    for (final viewerId in _peers.keys.toList()) {
-      await dismiss(viewerId, ByeReason.boardUnregistered);
+    _door = null;
+    // 先不收新的，再一起結束所有連著的：一條一條等的話，每一條不回應的都要等一次。
+    final closed = door?.close();
+    for (final peer in _arriving.values.toList()) {
+      _cut(peer);
     }
+    await Future.wait([
+      for (final viewerId in _peers.keys.toList())
+        dismiss(viewerId, ByeReason.boardUnregistered),
+    ]);
     await server?.close(force: true);
+    await closed;
   }
 }
 
 /// 一條連進來的連線，以及它目前代表哪一位鄉民端。
 class _Peer {
-  _Peer(this.socket, this.id, this.free, this.address);
+  _Peer(this.arrival);
+
+  /// 最底層的那條連線。
+  final Arrival arrival;
 
   /// 對方連進來的位址。
-  final String address;
+  String get address => arrival.address;
 
-  /// 把這條連線佔的名額還回去。重複呼叫只算一次。
-  final void Function() free;
+  /// 升級成 WebSocket 之後才有。
+  GuardedConnection? link;
 
-  final WebSocket socket;
+  /// 這條連線代表的鄉民端，升級之後才有。接回（[SignalServer.adopt]）時會改成
+  /// 原本那位的。
+  String id = '';
 
-  /// 這條連線代表的鄉民端。接回（[SignalServer.adopt]）時會改成原本那位的。
-  String id;
+  /// 這一步（交握、開始觀看）最多等到什麼時候。
+  Timer? deadline;
 
-  /// 連上之後一直不說話就關掉用的計時。
-  Timer? silence;
+  /// 對方那一邊結束了。
+  final ended = Completer<void>();
+
+  /// 正在照正常流程關掉。
+  Future<void>? closing;
 }

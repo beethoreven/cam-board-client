@@ -12,6 +12,8 @@ class MainActivity : FlutterActivity() {
         private const val BACKGROUND_CHANNEL = "tw.com.tutorarthur.camboard.client/background"
     }
 
+    private var alerts: BoardAlerts? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // 紀錄檔放在外部儲存空間裡 App 自己的資料夾（見 debug_log.dart）。
@@ -22,6 +24,11 @@ class MainActivity : FlutterActivity() {
         }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CameraControl.CHANNEL)
             .setMethodCallHandler(CameraControl(this))
+        alerts?.dispose()
+        alerts = BoardAlerts(
+            applicationContext,
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BoardAlerts.CHANNEL),
+        )
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BACKGROUND_CHANNEL)
             .setMethodCallHandler { call, result ->
                 try {
@@ -57,6 +64,8 @@ class MainActivity : FlutterActivity() {
     /** 畫面真的結束（不是轉螢幕）時，Flutter 那邊也跟著沒了，前景服務不能留著。 */
     override fun onDestroy() {
         if (isFinishing) BoardService.stop(this)
+        alerts?.dispose()
+        alerts = null
         super.onDestroy()
     }
 }

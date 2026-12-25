@@ -496,5 +496,95 @@ void main() {
       expect(h.server.dismissed, {'mac-12': ByeReason.removed});
       expect(find.text('11 個鄉民端正在看'), findsOneWidget);
     });
+
+    testWidgets('名稱後面有位址的最後一段；不知道位址時沒有', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      h.server.addresses['mac-1'] = '192.168.43.20';
+      await namedViewerJoins(tester, 'mac-1', '阿明');
+      await namedViewerJoins(tester, 'mac-2', '小華');
+
+      Finder inRow(String id, String text) => find.descendant(
+        of: find.byKey(ValueKey('viewer-$id')),
+        matching: find.text(text),
+      );
+      expect(inRow('mac-1', '.20'), findsOneWidget);
+      expect(inRow('mac-2', ''), findsOneWidget);
+    });
+  });
+
+  group('換了網路', () {
+    const question = '手機連到別的網路了，先不讓新的鄉民端加入。要讓這個網路上的人看嗎？';
+
+    testWidgets('等候中：問要不要在新的網路繼續，按「繼續」回到等候中並顯示新的位址', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      h.lanAddress = '172.20.5.9';
+      await h.controller.refreshAddress();
+      await tester.pumpAndSettle();
+      expect(find.text(question), findsOneWidget);
+      expect(find.text('等候中'), findsNothing);
+
+      await tester.tap(find.text('繼續'));
+      await tester.pumpAndSettle();
+      expect(find.text(question), findsNothing);
+      expect(find.text('172.20.5.9:47800'), findsOneWidget);
+    });
+
+    testWidgets('按「撤銷註冊」就撤銷', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      h.lanAddress = '172.20.5.9';
+      await h.controller.refreshAddress();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('撤銷註冊'));
+      await tester.pumpAndSettle();
+      expect(find.text('註冊'), findsOneWidget);
+      expect(h.advertiser.isAdvertising, isFalse);
+    });
+
+    testWidgets('有人在看、手機多連了一個網路：問的同時看的人不受影響', (tester) async {
+      await pumpApp(tester);
+      await register(tester);
+      await viewerJoins(tester, 'mac-1');
+      h.otherAddresses = ['172.20.5.9'];
+      await h.controller.refreshAddress();
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text(question), findsOneWidget);
+      expect(find.text('1 個鄉民端正在看'), findsOneWidget);
+      expect(find.text('不給看了'), findsOneWidget);
+    });
+
+    testWidgets('App 不在畫面上時自動撤銷註冊，回來時看得到原因', (tester) async {
+      var now = Duration.zero;
+      h.elapsed = () => now;
+      await pumpApp(tester);
+      await register(tester);
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      h.lanAddress = '172.20.5.9';
+      await h.controller.refreshAddress();
+      now = networkAwayLimit;
+      await h.controller.refreshAddress();
+      for (final state in [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pumpAndSettle();
+
+      expect(find.text('手機離開了註冊時的網路，已經自動撤銷註冊'), findsOneWidget);
+      expect(find.text('註冊'), findsOneWidget);
+    });
   });
 }

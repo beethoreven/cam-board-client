@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:cam_board_client/services/signal_server.dart';
 import 'package:cam_board_core/cam_board_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// 這裡用真的 WebSocket 連線，確認伺服器實際上能連、訊息格式正確。
@@ -13,6 +14,53 @@ HttpClient anyCertificate() =>
 
 Future<WebSocket> openSocket(int port) =>
     WebSocket.connect('wss://127.0.0.1:$port', customClient: anyCertificate());
+
+/// 這台電腦在區域網路上的位址（私有網段）；沒有接網路時是 null。
+Future<String?> ownLanAddress() async {
+  final interfaces = await NetworkInterface.list(
+    type: InternetAddressType.IPv4,
+  );
+  for (final interface in interfaces) {
+    for (final address in interface.addresses) {
+      if (!address.isLoopback &&
+          isLanPeer(address.address, localAddresses: [address.address])) {
+        return address.address;
+      }
+    }
+  }
+  return null;
+}
+
+/// 一條讀得很慢的連線：每讀一點就停一下。回傳它收到的那筆二進位資料。
+Future<({WebSocket socket, Future<Uint8List> received, Future<void> done})>
+_slowReader(int port) async {
+  // 在中間放一個轉送的，由它控制往鄉民端這個方向的速度。
+  final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  unawaited(
+    relay.first.then((client) async {
+      final upstream = await Socket.connect('127.0.0.1', port);
+      unawaited(client.done.catchError((Object _) {}));
+      unawaited(upstream.done.catchError((Object _) {}));
+      client.listen(upstream.add, onDone: upstream.destroy, onError: (_) {});
+      late final StreamSubscription<List<int>> reading;
+      reading = upstream.listen(
+        (data) {
+          client.add(data);
+          reading.pause(Future<void>.delayed(const Duration(milliseconds: 5)));
+        },
+        onDone: client.destroy,
+        onError: (_) {},
+      );
+    }),
+  );
+  final socket = await openSocket(relay.port);
+  final received = Completer<Uint8List>();
+  final done = Completer<void>();
+  socket.listen((data) {
+    if (data is Uint8List) received.complete(data);
+  }, onDone: done.complete);
+  return (socket: socket, received: received.future, done: done.future);
+}
 
 void main() {
   // 用埠 0 讓系統挑空的埠，避免跟這台機器上其他程式衝突。
@@ -305,52 +353,79 @@ void main() {
       );
     });
 
-    test('超過連線數上限的被拒絕，有人離開之後又連得進來', () async {
+    /// 連上並開始觀看，回傳它的編號和連線。
+    Future<(String, WebSocket)> watching(int port) async {
+      final incoming = <ViewerMessage>[];
+      final listening = server.messages.listen(incoming.add);
+      final viewer = await connect(port);
+      viewer.socket.add(const JoinMessage().encode());
+      await settle();
+      await listening.cancel();
+      expect(server.startWatching(incoming.single.viewerId), isTrue);
+      return (incoming.single.viewerId, viewer.socket);
+    }
+
+    test('看的人滿了：連得進來，但不能開始看；有人離開之後又可以', () async {
       server = WebSocketSignalServer(preferredPort: 0, maxViewers: 2);
       final port = await server.start(boardName: '教室白板');
-      final first = await connect(port);
-      await connect(port);
-      await settle();
-
-      await expectLater(connect(port), throwsA(isA<WebSocketException>()));
-
-      await first.socket.close();
-      await settle();
+      final (_, first) = await watching(port);
+      await watching(port);
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
       final third = await connect(port);
+      third.socket.add(const JoinMessage().encode());
       await settle();
-      expect(third.received.single, isA<HelloMessage>());
+      expect(server.startWatching(incoming.single.viewerId), isFalse);
+
+      await first.close();
+      await settle();
+      expect(server.startWatching(incoming.single.viewerId), isTrue);
     });
 
-    test('同一個位址佔不滿全部的名額，有一條關掉之後又連得進來', () async {
-      server = WebSocketSignalServer(
-        preferredPort: 0,
-        maxViewers: 16,
-        maxPerAddress: 2,
-      );
+    test('還沒開始看的滿了：最早來的那一條被關掉，新的照樣進得來，正在看的不受影響', () async {
+      server = WebSocketSignalServer(preferredPort: 0, maxWaiting: 2);
       final port = await server.start(boardName: '教室白板');
-      final first = await connect(port);
+      final (viewerId, _) = await watching(port);
+      final oldest = await connect(port);
       await connect(port);
-      await settle();
+      final fresh = await connect(port);
 
-      await expectLater(connect(port), throwsA(isA<WebSocketException>()));
-
-      await first.socket.close();
+      await oldest.done.timeout(const Duration(seconds: 2));
       await settle();
-      final third = await connect(port);
-      await settle();
-      expect(third.received.single, isA<HelloMessage>());
+      expect(fresh.received.single, isA<HelloMessage>());
+      expect(server.isConnected(viewerId), isTrue);
     });
 
-    test('同時湧進來的連線不會一起通過名額檢查', () async {
+    test('同一個位址的名額全是正在看的人：不收新的，有一條關掉之後又連得進來', () async {
       server = WebSocketSignalServer(preferredPort: 0, maxPerAddress: 2);
       final port = await server.start(boardName: '教室白板');
+      final (_, first) = await watching(port);
+      await watching(port);
 
-      final results = await Future.wait([
+      await expectLater(connect(port), throwsA(anything));
+
+      await first.close();
+      await settle();
+      final third = await connect(port);
+      await settle();
+      expect(third.received.single, isA<HelloMessage>());
+    });
+
+    test('同時湧進來的連線，留下來的不會超過名額', () async {
+      server = WebSocketSignalServer(preferredPort: 0, maxPerAddress: 2);
+      final port = await server.start(boardName: '教室白板');
+      var open = 0;
+
+      await Future.wait([
         for (var i = 0; i < 8; i++)
-          openSocket(port).then<WebSocket?>((s) => s).catchError((_) => null),
+          openSocket(port).then((socket) {
+            open++;
+            socket.listen((_) {}, onDone: () => open--);
+          }, onError: (_) {}),
       ]);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
 
-      expect(results.whereType<WebSocket>(), hasLength(2));
+      expect(open, inInclusiveRange(1, 2));
     });
 
     test('換連線接回來時，舊連線的名額馬上還回去', () async {
@@ -372,33 +447,97 @@ void main() {
       }
     });
 
-    test('連上之後一直不說話的會被關掉，並通報它走了', () async {
+    test('連上之後一直沒有開始看的會被關掉並通報它走了，中間說過話也一樣', () async {
       server = WebSocketSignalServer(
         preferredPort: 0,
-        silenceTimeout: const Duration(milliseconds: 150),
+        joinWithin: const Duration(milliseconds: 300),
       );
       final port = await server.start(boardName: '教室白板');
       final gone = <String>[];
       server.disconnections.listen(gone.add);
-      final viewer = await connect(port);
+      final silent = await connect(port);
+      final chatty = await connect(port);
+      final chatting = Timer.periodic(
+        const Duration(milliseconds: 50),
+        (_) => chatty.socket.add(const PingMessage(1).encode()),
+      );
+      addTearDown(chatting.cancel);
 
-      await viewer.done.timeout(const Duration(seconds: 2));
-      expect(gone, hasLength(1));
+      await silent.done.timeout(const Duration(seconds: 2));
+      await chatty.done.timeout(const Duration(seconds: 2));
+      expect(gone, hasLength(2));
     });
 
-    test('說過話的不會因為安靜而被關掉', () async {
+    test('開始看之後就算不說話也不會被關掉', () async {
       server = WebSocketSignalServer(
         preferredPort: 0,
-        silenceTimeout: const Duration(milliseconds: 150),
+        joinWithin: const Duration(milliseconds: 300),
       );
       final port = await server.start(boardName: '教室白板');
       final gone = <String>[];
       server.disconnections.listen(gone.add);
-      final viewer = await connect(port);
-      viewer.socket.add(const JoinMessage().encode());
+      await watching(port);
 
-      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await Future<void>.delayed(const Duration(milliseconds: 500));
       expect(gone, isEmpty);
+    });
+
+    test('交握一直沒做完的會被切斷：連加密都沒開始的、加密好了卻不送要求的', () async {
+      server = WebSocketSignalServer(
+        preferredPort: 0,
+        handshakeWithin: const Duration(milliseconds: 400),
+      );
+      final port = await server.start(boardName: '教室白板');
+      final plain = await Socket.connect('127.0.0.1', port);
+      final secure = await SecureSocket.connect(
+        '127.0.0.1',
+        port,
+        onBadCertificate: (_) => true,
+      );
+
+      for (final socket in [plain, secure]) {
+        await socket
+            .drain<void>()
+            .catchError((Object _) {})
+            .timeout(const Duration(seconds: 2));
+        socket.destroy();
+      }
+    });
+
+    test('拒絕之後就斷線，不留著等下一個要求', () async {
+      final port = await server.start(boardName: '教室白板');
+      final socket = await SecureSocket.connect(
+        '127.0.0.1',
+        port,
+        onBadCertificate: (_) => true,
+      );
+      socket.write('GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+
+      final reply = await socket
+          .fold(<int>[], (all, part) => [...all, ...part])
+          .timeout(const Duration(seconds: 2));
+      expect(latin1.decode(reply), startsWith('HTTP/1.1 400'));
+      socket.destroy();
+    });
+
+    test('手機一個區域網路位址都沒有、或讀不到時，區域網路來的也不收', () async {
+      final lan = await ownLanAddress();
+      if (lan == null) {
+        markTestSkipped('這台電腦沒有區域網路位址，做不出從區域網路來的連線');
+        return;
+      }
+      for (final ours in <Future<List<String>> Function()>[
+        () async => [],
+        () async => throw const SocketException('讀不到'),
+      ]) {
+        server = WebSocketSignalServer(preferredPort: 0, lanAddresses: ours);
+        final port = await server.start(boardName: '教室白板');
+        await expectLater(
+          WebSocket.connect('wss://$lan:$port', customClient: anyCertificate()),
+          throwsA(isA<WebSocketException>()),
+        );
+        await server.stop();
+      }
     });
 
     /// 不經過 dart:io 的 WebSocket，自己升級、自己送資料框，
@@ -484,6 +623,29 @@ void main() {
       socket.destroy();
     });
 
+    test('短時間內送來太多訊息的會被切斷，只是確認連線的那種也算', () async {
+      final port = await server.start(boardName: '教室白板');
+      final gone = <String>[];
+      server.disconnections.listen(gone.add);
+
+      final (messages, first) = await rawUpgrade(port);
+      for (var i = 0; i <= maxFramesPerWindow; i++) {
+        messages.add(rawFrame(const PingMessage(1).encode()));
+      }
+      await first.timeout(const Duration(seconds: 2));
+
+      final (controls, second) = await rawUpgrade(port);
+      for (var i = 0; i <= maxFramesPerWindow; i++) {
+        controls.add([0x89, 0x80, 0, 0, 0, 0]);
+      }
+      await second.timeout(const Duration(seconds: 2));
+
+      await settle();
+      expect(gone, hasLength(2));
+      messages.destroy();
+      controls.destroy();
+    });
+
     test('拆成幾個資料框送、加起來沒超過的訊息照常收到', () async {
       final port = await server.start(boardName: '教室白板');
       final incoming = <ViewerMessage>[];
@@ -514,6 +676,109 @@ void main() {
       await binary.done.timeout(const Duration(seconds: 2));
 
       expect(gone, hasLength(2));
+    });
+  });
+
+  group('對方連著卻不收資料', () {
+    /// 連上、開始觀看，之後不再讀任何東西；看板端再送給它 [bytes] 這麼多。
+    Future<({String id, Future<void> done, void Function() resume})> stalled(
+      int port, {
+      int bytes = 12 * 1024 * 1024,
+    }) async {
+      final incoming = <ViewerMessage>[];
+      final listening = server.messages.listen(incoming.add);
+      final socket = await openSocket(port);
+      final done = Completer<void>();
+      final reading = socket.listen((_) {}, onDone: done.complete);
+      socket.add(const JoinMessage().encode());
+      await settle();
+      await listening.cancel();
+      final id = incoming.single.viewerId;
+      server.startWatching(id);
+      reading.pause();
+      if (bytes > 0) server.sendBytes(id, Uint8List(bytes));
+      await settle();
+      return (id: id, done: done.future, resume: reading.resume);
+    }
+
+    test('結束它不用等它：很快就做完，連線真的斷掉，名額也還回來', () async {
+      server = WebSocketSignalServer(preferredPort: 0, maxPerAddress: 1);
+      final port = await server.start(boardName: '教室白板');
+      final viewer = await stalled(port);
+
+      await server
+          .dismiss(viewer.id, ByeReason.boardStopped)
+          .timeout(const Duration(seconds: 2));
+
+      viewer.resume();
+      await viewer.done.timeout(const Duration(seconds: 2));
+      final next = await connect(port);
+      await settle();
+      expect(next.received.single, isA<HelloMessage>());
+    });
+
+    test('好幾條都不收時撤銷註冊：一起結束，不會一條一條等', () async {
+      final port = await server.start(boardName: '教室白板');
+      for (var i = 0; i < 4; i++) {
+        await stalled(port, bytes: 8 * 1024 * 1024);
+      }
+
+      await server.stop().timeout(const Duration(seconds: 2));
+    });
+
+    test('一直沒有收：時間到就切斷，並通報它走了', () async {
+      server = WebSocketSignalServer(
+        preferredPort: 0,
+        sendStallAfter: const Duration(milliseconds: 400),
+      );
+      final port = await server.start(boardName: '教室白板');
+      final gone = <String>[];
+      server.disconnections.listen(gone.add);
+
+      final viewer = await stalled(port);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+
+      expect(gone, [viewer.id]);
+    });
+
+    test('收得慢但有在收的不會被切斷，資料完整送到', () async {
+      server = WebSocketSignalServer(
+        preferredPort: 0,
+        sendStallAfter: const Duration(milliseconds: 400),
+      );
+      final port = await server.start(boardName: '教室白板');
+      final gone = <String>[];
+      server.disconnections.listen(gone.add);
+      final incoming = <ViewerMessage>[];
+      server.messages.listen(incoming.add);
+      final (:socket, :received, :done) = await _slowReader(port);
+      socket.add(const JoinMessage().encode());
+      await settle();
+      final id = incoming.single.viewerId;
+      server.startWatching(id);
+      final photo = Uint8List.fromList([
+        for (var i = 0; i < 4 * 1024 * 1024; i++) i & 0xFF,
+      ]);
+      server.sendBytes(id, photo);
+
+      final got = await received.timeout(const Duration(seconds: 20));
+      expect(listEquals(got, photo), isTrue);
+      expect(gone, isEmpty);
+      await socket.close();
+      await done;
+    });
+
+    test('堆著送不出去的超過上限：馬上切斷，不再往上堆', () async {
+      final port = await server.start(boardName: '教室白板');
+      final gone = <String>[];
+      server.disconnections.listen(gone.add);
+      final viewer = await stalled(port, bytes: maxPendingShotBytes);
+      expect(gone, isEmpty, reason: '補送所有照片的量還在上限內');
+
+      server.sendBytes(viewer.id, Uint8List(8 * 1024 * 1024));
+      await settle();
+
+      expect(gone, [viewer.id]);
     });
   });
 
@@ -577,22 +842,6 @@ void main() {
   });
 
   group('鄉民端是從哪個位址連進來的', () {
-    /// 這台電腦在區域網路上的位址（私有網段）；沒有接網路時是 null。
-    Future<String?> ownLanAddress() async {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-      );
-      for (final interface in interfaces) {
-        for (final address in interface.addresses) {
-          if (!address.isLoopback &&
-              isLanPeer(address.address, localAddresses: [address.address])) {
-            return address.address;
-          }
-        }
-      }
-      return null;
-    }
-
     test('連著的鄉民端問得到位址', () async {
       final port = await server.start(boardName: '教室白板');
       final incoming = <ViewerMessage>[];

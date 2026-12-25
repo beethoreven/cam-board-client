@@ -50,6 +50,14 @@ class BoardService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == BoardAlerts.ACTION_STOP_SHOWING) {
+            // 通知上的「不給看了」。真正結束觀看的是 Flutter 那邊。
+            BoardAlerts.stopShowing()
+            BoardAlerts.clearViewers(this)
+            // 已經撤銷註冊了才按到留下來的通知：服務本來沒在跑，不要為了它留著。
+            if (wakeLock == null) stopSelf()
+            return START_NOT_STICKY
+        }
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
@@ -74,6 +82,7 @@ class BoardService : Service() {
         wifiLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         wifiLock = null
+        BoardAlerts.clearViewers(this)
         Log.i(TAG, "前景服務結束")
         super.onDestroy()
     }

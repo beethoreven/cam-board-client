@@ -2310,7 +2310,7 @@ void main() {
           await joinWith('guess-$i', addressA, '000000');
         }
 
-        await joinWith('mac-2', addressB, '123456');
+        await joinWith('mac-2', addressB, h.controller.pairingCode!);
 
         expect(h.server.dismissed.containsKey('mac-2'), isFalse);
         expect(h.controller.viewerCount, 1);
@@ -2723,7 +2723,7 @@ void main() {
           h.server.receive('mac-1', const JoinMessage());
           async.flushMicrotasks();
           h.controller.removeViewer('mac-1');
-          async.elapse(const Duration(hours: 3));
+          async.elapse(const Duration(hours: 1));
 
           h.server.addresses['mac-again'] = addressA;
           h.server.receive('mac-again', const JoinMessage());

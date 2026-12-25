@@ -28,8 +28,12 @@ abstract interface class CameraSource {
   /// 開啟鏡頭。已經開著時不做任何事。
   Future<void> open();
 
-  /// 關閉鏡頭。沒開時不做任何事。
+  /// 關閉鏡頭。沒開時不做任何事。關不掉時丟例外，[isOpen] 仍然是 true。
   Future<void> close();
+
+  /// 馬上讓鏡頭的畫面不再送出去，不用等。鏡頭還開著，之後要再 [close]；
+  /// 下一次 [open] 的畫面照常送。沒開時不做任何事。
+  void stopSending();
 
   Future<void> switchCamera();
 
@@ -112,13 +116,17 @@ class WebRtcCameraSource implements CameraSource {
   Future<void> close() async {
     final stream = _stream;
     if (stream == null) return;
-    _stream = null;
     _renderer.srcObject = null;
     for (final track in stream.getTracks()) {
       await track.stop();
     }
     await stream.dispose();
+    // 真的關掉了才算：中間出錯的話鏡頭可能還開著，不能說已經關了。
+    _stream = null;
   }
+
+  @override
+  void stopSending() => _track?.enabled = false;
 
   @override
   Future<void> switchCamera() async {
