@@ -1,4 +1,5 @@
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 /// App 不在畫面上時，用會響的通知告訴使用者重要的事。
 ///
@@ -55,8 +56,12 @@ class AndroidBoardAlerts implements BoardAlerts {
       _channel.invokeMethod<void>('autoUnregistered', {'text': why});
 
   @override
-  set onStopShowing(void Function()? handler) =>
-      _channel.setMethodCallHandler((call) async {
-        if (call.method == 'stopShowing') handler?.call();
-      });
+  set onStopShowing(void Function()? handler) {
+    // 看板端的流程在畫面開始畫之前（`runApp` 之前）就建好了，那時還不能收 Android
+    // 那邊送來的東西，要先準備好。已經準備好時不做任何事。
+    WidgetsFlutterBinding.ensureInitialized();
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'stopShowing') handler?.call();
+    });
+  }
 }
