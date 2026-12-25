@@ -10,7 +10,7 @@ plugins {
 // （已經在 .gitignore 裡）寫著金鑰檔的位置和密碼，格式見 `android/key.properties.example`。
 // 這個檔案不存在時（例如剛把專案抓下來）正式版會建置失敗，開發版不受影響。
 // 不能安靜地改用開發用的金鑰：那樣建出來的裝得起來，但不能更新用正式金鑰簽的版本，
-// 而且開發用金鑰的密碼是公開的，拿去發佈的話任何人都能做出蓋得過它的安裝檔。
+// 之後也換不回正式的金鑰，不能拿去發佈。
 val keyProperties = Properties().apply {
     val file = rootProject.file("key.properties")
     // 用 UTF-8 讀：預設的讀法遇到中文（例如路徑裡的字）會變成亂碼。
