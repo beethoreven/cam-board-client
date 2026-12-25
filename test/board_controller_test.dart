@@ -962,7 +962,7 @@ void main() {
 
     test('打開：畫面上有配對碼；沒帶的鄉民端被請去輸入，鏡頭不開', () async {
       h.controller.setPairing(true);
-      expect(h.controller.pairingCode, '123456');
+      expect(h.controller.pairingCode, '12345678');
 
       await joinWith('mac-1', '');
 
@@ -974,8 +974,8 @@ void main() {
 
     test('帶錯的不給看，帶對的照常加入', () async {
       h.controller.setPairing(true);
-      await joinWith('mac-1', '000000');
-      await joinWith('mac-2', '123456');
+      await joinWith('mac-1', '00000000');
+      await joinWith('mac-2', '12345678');
 
       expect(h.server.dismissed['mac-1'], ByeReason.pairingWrong);
       expect(h.server.dismissed.containsKey('mac-2'), isFalse);
@@ -985,12 +985,37 @@ void main() {
     test('連續錯 10 次之後，帶對了也先不收', () async {
       h.controller.setPairing(true);
       for (var i = 0; i < 10; i++) {
-        await joinWith('guess-$i', '000000');
+        await joinWith('guess-$i', '00000000');
       }
-      await joinWith('mac-1', '123456');
+      await joinWith('mac-1', '12345678');
 
       expect(h.server.dismissed['mac-1'], ByeReason.pairingLocked);
       expect(h.controller.viewerCount, 0);
+    });
+
+    test('只鎖一直錯的那個位址：別的位址帶對了照常加入，被鎖的過 30 秒又可以', () async {
+      var now = Duration.zero;
+      h = Harness()..elapsed = () => now;
+      await h.controller.register('教室白板');
+      h.controller.setPairing(true);
+      Future<void> joinFrom(String id, String address, String code) async {
+        h.server.addresses[id] = address;
+        await joinWith(id, code);
+      }
+
+      for (var i = 0; i < 10; i++) {
+        await joinFrom('guess-$i', '192.168.43.20', '00000000');
+      }
+      await joinFrom('mac-1', '192.168.43.20', '12345678');
+      expect(h.server.dismissed['mac-1'], ByeReason.pairingLocked);
+
+      await joinFrom('mac-2', '192.168.43.21', '12345678');
+      expect(h.server.dismissed.containsKey('mac-2'), isFalse);
+      expect(h.controller.viewerCount, 1);
+
+      now = pairingLockout;
+      await joinFrom('mac-3', '192.168.43.20', '12345678');
+      expect(h.controller.viewerCount, 2);
     });
 
     test('打開時已經在看的鄉民端不受影響，換連線也接得回來', () async {
@@ -1011,8 +1036,8 @@ void main() {
       expect(h.controller.viewerCount, 1);
 
       h.controller.setPairing(true);
-      expect(h.controller.pairingCode, '222222');
-      await joinWith('mac-2', '123456');
+      expect(h.controller.pairingCode, '22222222');
+      await joinWith('mac-2', '12345678');
       expect(h.server.dismissed['mac-2'], ByeReason.pairingWrong);
     });
 
@@ -1021,7 +1046,7 @@ void main() {
       await h.controller.unregister();
       await h.controller.register('教室白板');
 
-      expect(h.controller.pairingCode, '123456');
+      expect(h.controller.pairingCode, '12345678');
     });
   });
 
@@ -1648,11 +1673,11 @@ void main() {
       h.controller.setPairing(true);
       for (var i = 0; i < 15; i++) {
         h.server.gone.add('ghost-$i');
-        h.server.receive('ghost-$i', const JoinMessage(code: '000000'));
+        h.server.receive('ghost-$i', const JoinMessage(code: '00000000'));
         await pumpEventQueue();
       }
 
-      h.server.receive('mac-1', const JoinMessage(code: '123456'));
+      h.server.receive('mac-1', const JoinMessage(code: '12345678'));
       await pumpEventQueue();
 
       expect(h.server.dismissed, isEmpty);
@@ -2282,19 +2307,19 @@ void main() {
 
       setUp(() async {
         h.controller.setPairing(true);
-        await joinWith('mac-1', addressA, '123456');
+        await joinWith('mac-1', addressA, '12345678');
         await h.controller.removeViewer('mac-1');
       });
 
       test('被擋的位址帶對的配對碼也不收', () async {
-        await joinWith('mac-again', addressA, '123456');
+        await joinWith('mac-again', addressA, '12345678');
 
         expect(h.server.dismissed['mac-again'], ByeReason.removed);
         expect(h.controller.viewerCount, 0);
       });
 
       test('被擋的位址帶錯的配對碼：回的是被請出去，不是配對碼不對', () async {
-        await joinWith('mac-again', addressA, '000000');
+        await joinWith('mac-again', addressA, '00000000');
 
         expect(h.server.dismissed['mac-again'], ByeReason.removed);
       });
@@ -2307,7 +2332,7 @@ void main() {
 
       test('被擋的位址帶錯的配對碼不累計錯誤次數：別人帶對了照常加入', () async {
         for (var i = 0; i < 15; i++) {
-          await joinWith('guess-$i', addressA, '000000');
+          await joinWith('guess-$i', addressA, '00000000');
         }
 
         await joinWith('mac-2', addressB, h.controller.pairingCode!);
@@ -2317,7 +2342,7 @@ void main() {
       });
 
       test('沒被擋的位址帶錯的配對碼照舊回配對碼不對', () async {
-        await joinWith('mac-2', addressB, '000000');
+        await joinWith('mac-2', addressB, '00000000');
 
         expect(h.server.dismissed['mac-2'], ByeReason.pairingWrong);
       });

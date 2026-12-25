@@ -87,10 +87,10 @@ void main() {
 
       await tester.tap(find.byKey(const Key('pairing')));
       await tester.pump();
-      expect(find.text('123456'), findsOneWidget);
+      expect(find.text('12345678'), findsOneWidget);
 
       await register(tester);
-      expect(find.text('123456'), findsOneWidget);
+      expect(find.text('12345678'), findsOneWidget);
       expect(find.text('需要配對碼'), findsOneWidget);
     });
 

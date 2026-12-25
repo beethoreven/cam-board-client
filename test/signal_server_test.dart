@@ -255,7 +255,7 @@ void main() {
       // 連線本身是通的：兩邊都收得到對方的訊息。
       expect((hello as HelloMessage).name, '教室白板機密');
       final again = await openSocket(relay.port);
-      again.add(const JoinMessage(name: '阿明不公開', code: '864209').encode());
+      again.add(const JoinMessage(name: '阿明不公開', code: '86420975').encode());
       // 經過中繼站多繞一段，等到看板端真的收到為止（最多兩秒）。
       for (var i = 0; i < 100 && received.isEmpty; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -265,7 +265,7 @@ void main() {
       final wire = latin1.decode(seen, allowInvalid: true);
       final utf8Wire = utf8.decode(seen, allowMalformed: true);
       expect(seen.length, greaterThan(200));
-      for (final secret in ['教室白板機密', '阿明不公開', '864209', '"type"']) {
+      for (final secret in ['教室白板機密', '阿明不公開', '86420975', '"type"']) {
         expect(utf8Wire.contains(secret), isFalse, reason: secret);
         expect(wire.contains(secret), isFalse, reason: secret);
       }

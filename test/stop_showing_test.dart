@@ -43,7 +43,7 @@ void main() {
         },
         screenAwake: FakeScreenAwake(),
         background: FakeBackgroundKeeper(),
-        newPairingCode: () => '123456',
+        newPairingCode: () => '12345678',
       );
       server.messages.listen((m) {
         if (!ids.contains(m.viewerId)) ids.add(m.viewerId);
@@ -120,7 +120,7 @@ void main() {
       controller.setPairing(true);
       final (watching, _) = await open();
       watching.add(
-        JoinMessage(name: '小華', session: 'b' * 32, code: '123456').encode(),
+        JoinMessage(name: '小華', session: 'b' * 32, code: '12345678').encode(),
       );
       await wait(200);
       final (stranger, reading) = await open();

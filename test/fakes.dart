@@ -423,7 +423,7 @@ class Harness {
   Duration resumeGrace = const Duration(seconds: 10);
 
   /// 之後每次打開「需要配對碼」會拿到的配對碼，照順序。
-  final List<String> pairingCodes = ['123456', '222222', '333333'];
+  final List<String> pairingCodes = ['12345678', '22222222', '33333333'];
 
   /// 註冊期間多久重找一次位址。預設不找（零），要測這件事的測試自己設。
   Duration addressRefreshEvery = Duration.zero;

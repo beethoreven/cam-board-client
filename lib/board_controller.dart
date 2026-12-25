@@ -852,7 +852,7 @@ class BoardController extends ChangeNotifier {
       return;
     }
     // 有要求配對碼時，帶對了才往下做（才開鏡頭、才建連線）。
-    final pairing = _pairing.check(join.code, _elapsed());
+    final pairing = _pairing.check(join.code, _elapsed(), address: address);
     if (pairing != PairingResult.ok) {
       debugPrint('鄉民端 $viewerId 的配對碼沒過：${pairing.name}');
       _sayBye(viewerId, switch (pairing) {
